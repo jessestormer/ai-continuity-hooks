@@ -14,6 +14,13 @@ In the CURRENT project folder (project root AND any `memory/` subfolder — matc
 - **TODO.md = OPEN ITEMS ONLY** — stamp new items `(<date>)`; check off or DELETE anything now done or obsolete; give the precise next step + blockers, actionable cold.
 - Any other notes that drifted (README, relevant `memory/` files).
 
-EVIDENCE DISCIPLINE: write only what you can stand behind. State facts, not guesses; if a claim is unverified, label it as such rather than letting it read as confirmed. Write so a brand-new person — or a fresh Claude with zero memory of this conversation — could resume tomorrow and know EXACTLY what is true NOW.
+EVIDENCE DISCIPLINE: write only what you can stand behind. State facts, not guesses; if a claim is unverified, label it as such rather than letting it read as confirmed. Write so a brand-new person — or a fresh Claude with zero memory of this conversation — could resume tomorrow and know EXACTLY what is true NOW. Branch/deploy status claims (what's merged, shipped, or parked) require `git log` / `git merge-base --is-ancestor` evidence — notes and commit messages record intent at write-time and go stale as branches move.
+
+**HANDOFF SHAPE (required — this is what a cold reader actually acts on; the standard above is the goal, this is the form).** Every pass is a cold handoff — write as if the context is about to wipe, because that is what this whole system is for.
+- **`DEV_NOTES.md` opens with a `READ THIS FIRST` block of named fields:** branch + tip SHA · merged to main? · pushed/deployed? · test-suite counts · the ONE thing blocking progress. Fields, not prose — a fresh session gets the state in ten seconds.
+- **Then an `Only a human can do` section:** live checks needing real logins, taste calls, open rulings awaiting a decision (name them, or the next session silently re-decides them) — or the literal word `none`. Completed work is history; THIS is the handoff.
+- **Git evidence gathered NOW** for any merged / pushed / deployed claim, including `git status -sb` for unpushed commits — a fresh context cannot see local-only commits; an unpushed one simply vanishes from its view.
+- **Name dirty files that are NOT this session's work** (another chat's or another agent's in-progress edits) so the next session doesn't "helpfully" commit them.
+- **Cold-readable, NOT maximal:** on a quiet session the block is five short lines and `none`. If every pass grows verbose, this has overshot.
 
 When the notes are complete and saved, give a one-line summary of what you updated.
