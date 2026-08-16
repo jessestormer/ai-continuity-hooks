@@ -7,7 +7,7 @@
 &nbsp;![Python](https://img.shields.io/badge/python-3.x-blue)
 &nbsp;![Dependencies](https://img.shields.io/badge/dependencies-none%20%28stdlib%29-brightgreen)
 
-Small, fail-safe hooks that stop AI coding agents from **losing your work to a context reset**. The watchdog supports both Claude Code and Codex; the local-time injector and `/update-notes` command are Claude Code extras. Register the hook in the agent config you use, then let it force a notes pass before compaction eats the details.
+Small, fail-safe hooks that stop AI coding agents from **losing your work to a context reset**. The watchdog supports both Claude Code and Codex; the local-time injector is a Claude Code extra, and the on-demand notes pass ships as both a Claude Code `/update-notes` command and a Codex `$update-notes` skill. Register the hook in the agent config you use, then let it force a notes pass before compaction eats the details.
 
 Built and battle-tested in a real Claude Code workflow. Every component is fail-safe: if anything goes wrong, the hook exits cleanly and your session is never broken.
 
@@ -25,7 +25,7 @@ The watchdog fixes compaction loss for both agents; the Claude Code extras also 
 |---|---|---|
 | **`continuity_watchdog.py`** | Stop / PreCompact / SessionStart hook | Right before the window fills, **blocks the turn** and forces the agent to update your project notes while the detail still exists. Supports Claude Code and Codex with separate runtime detection, calibration ledgers, and Codex snapshots. |
 | **`inject_local_time.py`** | UserPromptSubmit hook | Injects the **real local date/time** into context — throttled (on session start, on a date rollover, else ~every 2h; **not** every message) — so Claude never guesses the date. |
-| **`update-notes.md`** | Slash command (`/update-notes`) | Run the same thorough notes pass **on demand**, any time. |
+| **`update-notes.md`** | Slash command (`/update-notes`) | Run the same thorough notes pass **on demand**, any time. A Codex skill twin (`$update-notes`) ships under `codex/skills/`. |
 
 Use all three, or just the one you want — they're independent.
 
@@ -41,9 +41,13 @@ AI Continuity Hooks/
 │   └── inject_local_time.py   <- Claude Code live-date injector
 ├── commands/
 │   └── update-notes.md        <- Claude Code /update-notes slash command
+├── codex/
+│   ├── skills/update-notes/   <- Codex $update-notes skill (copy into ~/.agents/skills/)
+│   └── prompts/update-notes.md<- optional Codex custom-prompt shim (/prompts:update-notes)
+├── .agents/skills/update-notes/ <- same skill, discoverable by Codex when working inside this repo
 ├── settings.snippet.json      <- Claude Code hooks block to merge into settings.json
 ├── codex.hooks.snippet.json   <- Codex hooks block to merge into hooks.json
-└── tests/                     <- runtime-boundary regression tests
+└── tests/                     <- runtime-boundary + promotion-queue regression tests
 ```
 
 ---
@@ -111,6 +115,16 @@ Codex has its own hooks file, `~/.codex/hooks.json`. Merge in the `Stop`, `PreCo
 
 Codex-specific behavior is intentionally isolated: Codex calibration writes to `.claude/state/compaction_log.codex.jsonl`, while Claude Code keeps `.claude/state/compaction_log.jsonl`. On Codex `PreCompact`, the hook also writes a project-local snapshot under `.codex/continuity/` because that event cannot rely on visible stdout.
 
+### Optional: install the Codex `$update-notes` skill
+
+Codex custom prompts are deprecated in favor of skills. When you work inside this repo, Codex discovers the checked-in skill directly from `.agents/skills/`. For use in every project:
+
+1. Copy `codex/skills/update-notes` into `$HOME/.agents/skills/` (so you end up with `$HOME/.agents/skills/update-notes/SKILL.md`).
+2. Optionally copy `codex/prompts/update-notes.md` into `$HOME/.codex/prompts/` for a CLI/IDE prompt shim where custom prompts are still supported.
+3. Restart Codex or open a new chat so the skill is loaded.
+
+Invoke it as `$update-notes` — the Codex counterpart of the Claude Code `/update-notes` command. Where custom prompts are available, the shim appears as `/prompts:update-notes`.
+
 ### 4. Verify
 
 - **Date hook** — run the script directly; it prints today's local date on the first run, then stays silent on an immediate re-run (that's the throttle working):
@@ -121,7 +135,8 @@ Codex-specific behavior is intentionally isolated: Codex calibration writes to `
 - **Watchdog** — it only fires once a session is **already past ~50% of the model's window** (the re-arm floor), so you can't demo it on a brand-new chat by lowering the fire threshold alone. To force a fire cold, drop BOTH the fire threshold and the re-arm floor for one session:
   - macOS/Linux: `NOTES_WATCHDOG_TOKENS=1 NOTES_WATCHDOG_REARM_TOKENS=0 claude` — the next Stop triggers the notes pass.
   - Windows (PowerShell): `$env:NOTES_WATCHDOG_TOKENS=1; $env:NOTES_WATCHDOG_REARM_TOKENS=0; claude` (later unset with `Remove-Item Env:NOTES_WATCHDOG_TOKENS,Env:NOTES_WATCHDOG_REARM_TOKENS`).
-- **Command:** type `/update-notes` in any project.
+- **Command:** type `/update-notes` in any project (Codex: `$update-notes` once the skill is installed).
+- **Tests:** `python tests/test_dual_runtime_boundary.py` and `python tests/test_promotion_queue.py` from the repo root.
 
 ---
 
@@ -130,10 +145,10 @@ Codex-specific behavior is intentionally isolated: Codex calibration writes to `
 All in the **TUNABLES** block at the top of `continuity_watchdog.py`:
 
 - **Where it runs** — `WATCHDOG_ROOT`: empty = every project (default); set a path to confine it to one tree. (Env: `CONTINUITY_WATCHDOG_ROOT`.)
-- **When it fires (self-calibrating, default)** — the watchdog reads its own runtime-specific compaction log (`compaction_log.jsonl` for Claude Code, `compaction_log.codex.jsonl` for Codex) and fires just below where auto-compaction is *actually* happening lately (auto-trigger events only, recent history, matched by window), so it tracks drift instead of going stale. Tunables: `AUTOCAL_LOOKBACK_DAYS` / `AUTOCAL_MIN_SAMPLES` / `AUTOCAL_ANCHOR_PCT` / `AUTOCAL_RUNWAY`. Until a project has logged a few auto-compactions it falls back to the fixed fractions `WATCHDOG_PCT_1M` / `WATCHDOG_PCT_200K`. Force a fixed threshold with env `NOTES_WATCHDOG_PCT` (a fraction) or `NOTES_WATCHDOG_TOKENS` (an absolute count); turn calibration off entirely with `NOTES_WATCHDOG_AUTOCAL=0`.
+- **When it fires (self-calibrating, default)** — the watchdog reads its own runtime-specific compaction log (`compaction_log.jsonl` for Claude Code, `compaction_log.codex.jsonl` for Codex) and fires just below where auto-compaction is *actually* happening lately (auto-trigger events only, recent history, matched by window), so it tracks drift instead of going stale. Only **auto** compactions are logged — a manual `/compact` reflects your choice of when to compact, not the runtime's real cap, so it never enters the ledger (it still sets the "verify your notes" flag for the next start). Tunables: `AUTOCAL_LOOKBACK_DAYS` / `AUTOCAL_MIN_SAMPLES` / `AUTOCAL_ANCHOR_PCT` / `AUTOCAL_RUNWAY`; on Codex the runway scales to the (smaller) window via `CODEX_AUTOCAL_RUNWAY_PCT` / `CODEX_AUTOCAL_MIN_RUNWAY`. Until a project has logged a few auto-compactions it falls back to the fixed fractions `WATCHDOG_PCT_1M` / `WATCHDOG_PCT_200K`. Force a fixed threshold with env `NOTES_WATCHDOG_PCT` (a fraction) or `NOTES_WATCHDOG_TOKENS` (an absolute count); turn calibration off entirely with `NOTES_WATCHDOG_AUTOCAL=0`.
 - **Re-arm floor** — `REARM_PCT` (0.50): after firing, the watchdog stays silent — and won't fire at all — until context drops below this fraction of the window. This is why a fresh, low-token chat can't trigger it even with `NOTES_WATCHDOG_TOKENS=1`. Override with env `NOTES_WATCHDOG_REARM_PCT`, or `NOTES_WATCHDOG_REARM_TOKENS` (set to `0` to allow an immediate test fire).
 - **Model windows** — `window_for_model()`: edit the name list / sizes if your models differ.
-- **What notes get written** — `build_notes_directive()`: this is just text. Rewrite it to match YOUR doc names and standards (it's the easiest thing to repurpose).
+- **What notes get written** — `build_notes_directive()`: this is just text. Rewrite it to match YOUR doc names and standards (it's the easiest thing to repurpose). Out of the box it asks for the four docs above plus two habits: a required **HANDOFF SHAPE** (DEV_NOTES.md opens with a `READ THIS FIRST` block of named fields — branch + tip SHA, merged?, pushed/deployed?, test counts, the one blocker — then an `Only a human can do` section or `none`, with git evidence gathered now for any merged/pushed claim), and a **PROMOTION CANDIDATES** queue in LESSONS.md for learnings that generalize beyond the project. The queue is checked at every SessionStart: while it holds live items the hook nudges you to promote them to your shared/team knowledge base and clear the queue; a cleared queue (checked-off items, an "all promoted" line, or an HTML comment) stays quiet.
 
 The date hook is throttled (session-start + date-change + every ~2h). Tune the interval with the `LOCAL_TIME_REFRESH_SECONDS` env var (e.g. `0` to inject every turn, `21600` for 6h). To restrict it to one project, gate on `os.getcwd()` at the top of `inject_local_time.py`.
 
