@@ -87,7 +87,12 @@ REARM_PCT         = 0.50   # re-arm once context drops back below this fraction
 AUTOCAL_LOOKBACK_DAYS = 14      # only consider auto-compactions from the last N days
 AUTOCAL_MIN_SAMPLES   = 3       # need at least this many recent points before trusting the estimate
 AUTOCAL_ANCHOR_PCT    = 0.15    # anchor at the 15th percentile of recent points (robust to a lone low outlier)
-AUTOCAL_RUNWAY        = 50_000  # fire this far below the anchor, leaving room to finish the notes pass
+AUTOCAL_RUNWAY        = 50_000  # fire this far below the anchor, leaving room to finish the notes pass (Claude-sized)
+# Codex windows are much smaller (~258k observed), where a flat 50k runway would
+# eat a fifth of the window. Codex scales the runway to a fraction of its window
+# instead, with a floor so it never gets too tight to write the notes.
+CODEX_AUTOCAL_RUNWAY_PCT = 0.05   # runway = 5% of the Codex window ...
+CODEX_AUTOCAL_MIN_RUNWAY = 8_000  # ... but never less than this, and never more than AUTOCAL_RUNWAY
 
 # Env overrides: NOTES_WATCHDOG_PCT (one fraction for ALL windows),
 #                NOTES_WATCHDOG_TOKENS (absolute fire threshold for ALL models),
@@ -189,6 +194,15 @@ def compaction_estimate(window: int, runtime: str = "claude"):
     return _percentile(pts, AUTOCAL_ANCHOR_PCT)
 
 
+def _autocal_runway(window: int, runtime: str = "claude") -> int:
+    """How far below the calibrated compaction point to fire. Claude uses the flat
+    AUTOCAL_RUNWAY; Codex scales it to its (much smaller) window, clamped between
+    CODEX_AUTOCAL_MIN_RUNWAY and AUTOCAL_RUNWAY."""
+    if runtime == "codex":
+        return min(AUTOCAL_RUNWAY, max(CODEX_AUTOCAL_MIN_RUNWAY, int(window * CODEX_AUTOCAL_RUNWAY_PCT)))
+    return AUTOCAL_RUNWAY
+
+
 def watchdog_tokens(model: str = "", window: int = None, runtime: str = "claude") -> int:
     env = os.environ.get("NOTES_WATCHDOG_TOKENS")   # absolute override (used by tests)
     if env and env.strip().isdigit():
@@ -199,7 +213,7 @@ def watchdog_tokens(model: str = "", window: int = None, runtime: str = "claude"
         return int(window * watchdog_pct(window))
     est = compaction_estimate(window, runtime)      # data-driven: aim just below the real compaction point
     if est is not None:
-        thresh = est - AUTOCAL_RUNWAY
+        thresh = est - _autocal_runway(window, runtime)
         return max(int(window * 0.50), min(thresh, int(window * 0.95)))   # sanity clamp
     return int(window * watchdog_pct(window))       # fallback: fixed fraction (cold start, no data)
 
