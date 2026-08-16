@@ -12,8 +12,11 @@ TODO) fully up to date while the detail still exists.
                   window, it BLOCKS the stop and makes the agent update the notes
                   before it is allowed to finish the turn.
   PreCompact   -> BACKSTOP. Fires right before a compaction; it can't make the agent
-                  work (the turn is over), so it logs the real compaction size and
-                  drops a per-session "verify your notes" flag for the next start.
+                  work (the turn is over), so it drops a per-session "verify your
+                  notes" flag for the next start and — for AUTO compactions only —
+                  logs the real compaction size to the calibration ledger. A manual
+                  /compact still sets the flag (and the Codex snapshot) but is not
+                  logged: it reflects the user's choice, not the real cap.
   SessionStart -> If this session was just resumed/compacted, injects a reminder
                   to verify/finish the notes before continuing.
 
@@ -758,6 +761,7 @@ def handle_precompact(data: dict) -> None:
     project = _project_name(data)
     session_id = data.get("session_id", "")
     runtime = "codex" if _is_codex_payload(data) else "claude"
+    trigger = (data.get("trigger") or "").lower()
     snapshot_path = ""
     if runtime == "codex":
         try:
@@ -765,24 +769,33 @@ def handle_precompact(data: dict) -> None:
         except Exception:
             snapshot_path = ""
 
-    _log_compaction({
-        "ts": _now(), "event": "PreCompact", "trigger": data.get("trigger"),
-        "session_id": session_id, "project": project, "model": model,
-        "used_tokens": used, "window": window, "cwd": _session_cwd(data),
-        "runtime": runtime, "snapshot_path": snapshot_path,
-    })
+    # LEDGER IS AUTO-ONLY. A manual /compact is the user's OWN choice of when to
+    # compact — not where the system actually auto-compacts — so logging it would
+    # pollute the self-calibration ledger and the "when does compaction really
+    # happen" record. Only trigger=="auto" is logged. (The pending-notes flag and
+    # the Codex snapshot below still run for manual compactions too — those are
+    # protective, not numbers.)
+    if trigger == "auto":
+        _log_compaction({
+            "ts": _now(), "event": "PreCompact", "trigger": trigger,
+            "session_id": session_id, "project": project, "model": model,
+            "used_tokens": used, "window": window, "cwd": _session_cwd(data),
+            "runtime": runtime, "snapshot_path": snapshot_path,
+        })
     try:
         os.makedirs(STATE_DIR, exist_ok=True)
         with open(_pending_flag_path(session_id), "w", encoding="utf-8") as fh:
             fh.write(_now())
     except Exception:
         pass
-    where = (" at ~%s context tokens" % format(used, ",")) if used else ""
-    snapshot = (" Snapshot: %s" % snapshot_path) if snapshot_path else ""
-    print(json.dumps({
-        "systemMessage": "Auto-compaction fired%s in [%s] (%s) — context is being summarized; session detail may be lost.%s"
-                         % (where, project, model or "unknown", snapshot),
-    }))
+
+    if trigger == "auto":
+        where = (" at ~%s context tokens" % format(used, ",")) if used else ""
+        snapshot = (" Snapshot: %s" % snapshot_path) if snapshot_path else ""
+        print(json.dumps({
+            "systemMessage": "Auto-compaction fired%s in [%s] (%s) — context is being summarized; session detail may be lost.%s"
+                             % (where, project, model or "unknown", snapshot),
+        }))
 
 
 def handle_session_start(data: dict) -> None:
