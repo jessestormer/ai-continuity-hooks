@@ -289,6 +289,14 @@ def build_notes_directive(today: str) -> str:
         f"  - TODO.md = OPEN ITEMS ONLY. Stamp new items `({today})`. Check off or DELETE "
         "anything now done or obsolete. Give the precise next step + blockers, actionable cold.\n"
         "  - Any other notes that drifted (README, relevant memory/ files).\n"
+        "  - CROSS-PROJECT CATCH: if something you learned this session clearly generalizes "
+        "BEYOND this project (a reusable API gotcha, a cross-project convention, a build/tooling "
+        "pattern), do NOT route it to a shared knowledge base from here — capture it under a "
+        "`## PROMOTION CANDIDATES` heading in LESSONS.md so it survives the reset, to be "
+        "promoted deliberately later (not under compaction pressure). That section is a "
+        "QUEUE, not a log: when items are eventually promoted, DELETE them from it and "
+        "record where each one landed in CHANGELOG.md — a 'these were all promoted' "
+        "receipt left in the queue reads as open work to the next reader.\n"
         "\n"
         "WRITING STANDARD: assume the reader is a brand-new person — or a fresh Claude with "
         "zero memory of this conversation — who must resume tomorrow and know EXACTLY what is "
@@ -812,29 +820,143 @@ def handle_precompact(data: dict) -> None:
         }))
 
 
+# PROMOTION CANDIDATES queue detection. The directive asks the agent to park
+# generalizable learnings under `## PROMOTION CANDIDATES` in LESSONS.md; at the
+# next SessionStart the hook nudges the agent to promote them. A queue that has
+# been dealt with is often annotated rather than emptied — agents write "all
+# promoted" or "EMPTY (all cleared <date>)" where the items used to be. Read
+# literally that is still text, so a naive "any text?" check nags forever and
+# the agent that tried to be tidy gets punished for it. Any of these markers on
+# a NON-item line clears the section.
+_PROMOTION_DONE_MARKERS = (
+    "empty", "cleared", "none remain", "no candidates", "no open candidates",
+    "nothing pending", "nothing open", "nothing left",
+    "all promoted", "already promoted", "promoted (", "promoted —", "promoted:",
+)
+_BULLETS = ("- ", "* ", "+ ")
+_CHECKED = ("- [x]", "* [x]", "+ [x]", "- ~~", "* ~~", "+ ~~")
+
+
+def _strip_html_comments(text: str) -> str:
+    """Drop <!-- ... --> spans, including unterminated ones. Pure string ops, no regex."""
+    out, rest = [], text
+    while True:
+        start = rest.find("<!--")
+        if start == -1:
+            out.append(rest)
+            return "".join(out)
+        out.append(rest[:start])
+        end = rest.find("-->", start + 4)
+        if end == -1:
+            return "".join(out)
+        rest = rest[end + 3:]
+
+
+def _is_list_item(line: str) -> bool:
+    """Markdown bullet or ordered item, allowing up to 3 leading spaces."""
+    s = line.lstrip(" ")
+    if len(line) - len(s) > 3:
+        return False
+    if s.startswith(_BULLETS):
+        return True
+    digits = 0
+    while digits < len(s) and s[digits].isdigit():
+        digits += 1
+    return digits > 0 and s[digits:digits + 2] in (". ", ") ")
+
+
+def _promotion_queue_is_pending(body: str) -> bool:
+    """True only when the PROMOTION CANDIDATES body holds work still to do.
+
+    Rules, in order: HTML comments never count (that is where a keep-this-empty
+    note belongs). A done-marker on a non-item line clears the whole section.
+    Items checked off or struck through do not count. Prose with no list items at
+    all is a receipt, not a queue. What survives — at least one live, unchecked
+    item — nags. A done-word INSIDE an item (e.g. "- the empty-state UI pattern")
+    is deliberately not a clear; only status lines can silence the queue.
+    """
+    lines = [ln.strip() for ln in _strip_html_comments(body or "").splitlines()]
+    live = 0
+    for line in lines:
+        if not line:
+            continue
+        if not _is_list_item(line):
+            # A status/prose line. If it declares the queue done, believe it.
+            low = line.lower()
+            if any(m in low for m in _PROMOTION_DONE_MARKERS):
+                return False
+            continue
+        if line.lower().startswith(_CHECKED):
+            continue
+        live += 1
+    return live > 0
+
+
+def _pending_promotion_note(data: dict) -> str:
+    """If this project's LESSONS.md has a PROMOTION CANDIDATES section with live
+    items (captured by the watchdog directive at a past compaction), return a
+    one-line nudge to promote them. Runtime-agnostic; never raises."""
+    try:
+        proj = _session_cwd(data)
+        if not proj:
+            return ""
+        for cand in (os.path.join(proj, "LESSONS.md"),
+                     os.path.join(proj, "memory", "LESSONS.md")):
+            if not os.path.isfile(cand):
+                continue
+            with open(cand, encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+            idx = text.lower().find("## promotion candidates")
+            if idx == -1:
+                continue
+            after = text[idx + len("## promotion candidates"):]
+            nxt = after.find("\n## ")
+            body = (after if nxt == -1 else after[:nxt])
+            if not _promotion_queue_is_pending(body):
+                continue
+            return ("NOTE: this project's LESSONS.md has unpromoted PROMOTION "
+                    "CANDIDATES (reusable cross-project discoveries captured at a past "
+                    "compaction). Promote them deliberately to your shared/team knowledge "
+                    "base, then DELETE the promoted items from that section — record where "
+                    "each one landed in CHANGELOG.md instead, so the queue itself goes back "
+                    "to holding only open work.")
+        return ""
+    except Exception:
+        return ""
+
+
 def handle_session_start(data: dict) -> None:
+    # Speak up if THIS session was compacted/resumed (primary signal is the
+    # per-session `source`; the per-session flag is a same-session backstop), OR
+    # if this project has pending cross-project PROMOTION CANDIDATES to promote.
     source = (data.get("source") or "").lower()
     flag = _pending_flag_path(data.get("session_id", ""))
-    if source not in ("compact", "resume") and not os.path.isfile(flag):
-        return
+    compacted = source in ("compact", "resume") or os.path.isfile(flag)
     try:
         if os.path.isfile(flag):
             os.remove(flag)
     except Exception:
         pass
-    context = (
-        "This session was just compacted or resumed — fine detail from earlier may "
-        "have been lost. Before continuing, open this project's DEV_NOTES.md, "
-        "CHANGELOG.md, LESSONS.md and TODO.md (project root or memory/) and confirm "
-        "they reflect the true current state; finish any notes that were left incomplete."
-    )
-    latest_snapshot = _latest_codex_snapshot_path(data)
-    if latest_snapshot:
-        context += " Also read the Codex continuity snapshot at %s." % latest_snapshot
+    parts = []
+    if compacted:
+        parts.append(
+            "This session was just compacted or resumed — fine detail from earlier may "
+            "have been lost. Before continuing, open this project's DEV_NOTES.md, "
+            "CHANGELOG.md, LESSONS.md and TODO.md (project root or memory/) and confirm "
+            "they reflect the true current state; finish any notes that were left incomplete."
+        )
+        latest_snapshot = _latest_codex_snapshot_path(data)
+        if latest_snapshot:
+            parts.append("Also read the Codex continuity snapshot at %s." % latest_snapshot)
+    promo = _pending_promotion_note(data)
+    if promo:
+        parts.append(promo)
+    if not parts:
+        return
     print(json.dumps({
         "hookSpecificOutput": {
             "hookEventName": "SessionStart",
-            "additionalContext": context,
+            "additionalContext": " ".join(parts),
         }
     }))
 
