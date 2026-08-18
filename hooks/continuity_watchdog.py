@@ -12,8 +12,13 @@ TODO) fully up to date while the detail still exists.
                   window, it BLOCKS the stop and makes the agent update the notes
                   before it is allowed to finish the turn.
   PreCompact   -> BACKSTOP. Fires right before a compaction; it can't make the agent
-                  work (the turn is over), so it logs the real compaction size and
-                  drops a per-session "verify your notes" flag for the next start.
+                  work (the turn is over), so it drops a per-session "verify your
+                  notes" flag for the next start and — for AUTO compactions only —
+                  logs the real compaction size to the calibration ledger. A manual
+                  /compact still sets the flag (and the Codex snapshot) but is not
+                  logged: it reflects the user's choice, not the real cap. It does
+                  still print a warning, because a manual compaction discards detail
+                  just as thoroughly -- only the NUMBERS are auto-only.
   SessionStart -> If this session was just resumed/compacted, injects a reminder
                   to verify/finish the notes before continuing.
 
@@ -65,11 +70,25 @@ def window_for_model(model: str, observed_used: int = 0) -> int:
 
 # TRIGGER FRACTION per window class. Auto-compaction fires near the FULL window,
 # so leave enough headroom to actually write the notes (~40-50k tokens):
-#   1M window   -> 0.95  (fire ~950k, ~50k of room)
+#   1M window   -> 0.88  (fire ~880k, below the band where compaction really fires)
 #   200k window -> 0.80  (fire ~160k, ~40k of room; 0.95 would leave too little)
-WATCHDOG_PCT_1M   = 0.95
+#
+# RECALIBRATION (2026-08). WATCHDOG_PCT_1M was 0.95, measured back when 1M models
+# auto-compacted at ~1,000k. It went stale and silently missed real compactions:
+# auto points observed in real usage came in at 920,309 (92.0%), 932,349 (93.2%)
+# and 925,452 (92.5%). A 950k threshold sits ABOVE all three, so the watchdog
+# could never fire first. 0.88 (~880k) sits below the lowest observed point with
+# ~40k of margin -- and matches what self-calibration itself computed on the same
+# data. Re-check this number periodically: it is a fact about vendor behavior,
+# and vendor behavior drifts.
+WATCHDOG_PCT_1M   = 0.88
 WATCHDOG_PCT_200K = 0.80
 REARM_PCT         = 0.50   # re-arm once context drops back below this fraction
+
+# THE ERROR HERE IS ASYMMETRIC -- bias every estimate DOWNWARD. Firing too early
+# costs one redundant notes pass. Firing too late costs the whole session's
+# detail, which is the only thing this tool exists to prevent. Whenever the two
+# directions trade off, take the earlier fire.
 
 # SELF-CALIBRATION (optional, on by default). The token count at which Claude
 # Code auto-compacts is NOT fixed — it varies by model and has been observed to
@@ -81,10 +100,26 @@ REARM_PCT         = 0.50   # re-arm once context drops back below this fraction
 # the same window class as the current model, and only recent history (so it
 # follows drift). Falls back to the fixed fraction until there's enough data
 # (a fresh install has none). Disable with env NOTES_WATCHDOG_AUTOCAL=0.
-AUTOCAL_LOOKBACK_DAYS = 14      # only consider auto-compactions from the last N days
-AUTOCAL_MIN_SAMPLES   = 3       # need at least this many recent points before trusting the estimate
+AUTOCAL_LOOKBACK_DAYS = 14      # Codex default: it compacts often, so 14 days always has data
+AUTOCAL_MIN_SAMPLES   = 3       # Codex default
 AUTOCAL_ANCHOR_PCT    = 0.15    # anchor at the 15th percentile of recent points (robust to a lone low outlier)
-AUTOCAL_RUNWAY        = 50_000  # fire this far below the anchor, leaving room to finish the notes pass
+AUTOCAL_RUNWAY        = 50_000  # fire this far below the anchor, leaving room to finish the notes pass (Claude-sized)
+
+# CLAUDE CODE GATES (2026-08). Self-calibration was INERT on the Claude Code side
+# and nothing revealed it. It needed 3 auto-compactions inside 14 days; ordinary
+# usage spread across projects produces 1-2, so `compaction_estimate()` returned
+# None essentially always and the code silently ran the fixed fallback it exists
+# to replace. The math was never wrong -- the precondition was simply never
+# checked against the real event RATE. Claude Code therefore gets its own, looser
+# gates. Codex keeps 3/14 (it genuinely compacts that often); these are
+# runtime-gated so Codex physics are untouched.
+CLAUDE_AUTOCAL_LOOKBACK_DAYS = 45   # wide enough that ordinary Claude Code usage actually feeds it
+CLAUDE_AUTOCAL_MIN_SAMPLES   = 2    # two real observations beat one stale constant
+# Codex windows are much smaller (~258k observed), where a flat 50k runway would
+# eat a fifth of the window. Codex scales the runway to a fraction of its window
+# instead, with a floor so it never gets too tight to write the notes.
+CODEX_AUTOCAL_RUNWAY_PCT = 0.05   # runway = 5% of the Codex window ...
+CODEX_AUTOCAL_MIN_RUNWAY = 8_000  # ... but never less than this, and never more than AUTOCAL_RUNWAY
 
 # Env overrides: NOTES_WATCHDOG_PCT (one fraction for ALL windows),
 #                NOTES_WATCHDOG_TOKENS (absolute fire threshold for ALL models),
@@ -106,6 +141,31 @@ def watchdog_pct(window: int) -> float:
 
 def _autocal_off() -> bool:
     return os.environ.get("NOTES_WATCHDOG_AUTOCAL", "1").strip().lower() in ("0", "false", "no")
+
+
+def _autocal_lookback_days(runtime: str = "claude") -> int:
+    return AUTOCAL_LOOKBACK_DAYS if runtime == "codex" else CLAUDE_AUTOCAL_LOOKBACK_DAYS
+
+
+def _autocal_min_samples(runtime: str = "claude") -> int:
+    return AUTOCAL_MIN_SAMPLES if runtime == "codex" else CLAUDE_AUTOCAL_MIN_SAMPLES
+
+
+def _vendor_compact_budget() -> int:
+    """Claude Code auto-compaction is now a TOKEN BUDGET, not a percentage.
+
+    When CLAUDE_CODE_AUTO_COMPACT_WINDOW is set, compaction fires at that token
+    count regardless of the model's real window -- and the status line still
+    shows a percentage of the FULL window, so a percentage-based threshold is
+    meaningless in that configuration. Read the budget and aim below it.
+    Returns 0 when unset or unparseable. (Documented range 100k-1M, plain int.)
+    """
+    raw = (os.environ.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW") or "").strip()
+    if raw.isdigit():
+        val = int(raw)
+        if 1_000 <= val <= 10_000_000:
+            return val
+    return 0
 
 
 def _percentile(sorted_vals: list, pct: float) -> int:
@@ -134,7 +194,7 @@ def _recent_auto_points(window: int, runtime: str = "claude") -> list:
     reports the context window directly in token_count events.
     """
     try:
-        cutoff = datetime.datetime.now() - datetime.timedelta(days=AUTOCAL_LOOKBACK_DAYS)
+        cutoff = datetime.datetime.now() - datetime.timedelta(days=_autocal_lookback_days(runtime))
     except Exception:
         return []
     pts = []
@@ -180,10 +240,19 @@ def compaction_estimate(window: int, runtime: str = "claude"):
     if _autocal_off():
         return None
     pts = _recent_auto_points(window, runtime)
-    if len(pts) < AUTOCAL_MIN_SAMPLES:
+    if len(pts) < _autocal_min_samples(runtime):
         return None
     pts.sort()
     return _percentile(pts, AUTOCAL_ANCHOR_PCT)
+
+
+def _autocal_runway(window: int, runtime: str = "claude") -> int:
+    """How far below the calibrated compaction point to fire. Claude uses the flat
+    AUTOCAL_RUNWAY; Codex scales it to its (much smaller) window, clamped between
+    CODEX_AUTOCAL_MIN_RUNWAY and AUTOCAL_RUNWAY."""
+    if runtime == "codex":
+        return min(AUTOCAL_RUNWAY, max(CODEX_AUTOCAL_MIN_RUNWAY, int(window * CODEX_AUTOCAL_RUNWAY_PCT)))
+    return AUTOCAL_RUNWAY
 
 
 def watchdog_tokens(model: str = "", window: int = None, runtime: str = "claude") -> int:
@@ -194,11 +263,29 @@ def watchdog_tokens(model: str = "", window: int = None, runtime: str = "claude"
         window = window_for_model(model)
     if os.environ.get("NOTES_WATCHDOG_PCT"):        # explicit fraction override beats calibration
         return int(window * watchdog_pct(window))
+    fixed = int(window * watchdog_pct(window))      # the fixed fraction for this window class
+    runway = _autocal_runway(window, runtime)
+
+    # VENDOR TOKEN BUDGET beats everything. If an explicit auto-compact window is
+    # configured, compaction fires THERE, so aim below it no matter what a
+    # percentage of the model window would say. Claude Code only -- Codex has no
+    # such knob, and its threshold must stay exactly as it was.
+    if runtime != "codex":
+        budget = _vendor_compact_budget()
+        if budget and budget < window:
+            fixed = min(fixed, max(int(budget * 0.50), budget - runway))
+
     est = compaction_estimate(window, runtime)      # data-driven: aim just below the real compaction point
     if est is not None:
-        thresh = est - AUTOCAL_RUNWAY
-        return max(int(window * 0.50), min(thresh, int(window * 0.95)))   # sanity clamp
-    return int(window * watchdog_pct(window))       # fallback: fixed fraction (cold start, no data)
+        thresh = est - runway
+        if runtime == "codex":
+            return max(int(window * 0.50), min(thresh, int(window * 0.95)))   # Codex physics unchanged
+        # CLAUDE CODE: the estimate may only pull the threshold DOWN, never up.
+        # Stale-high observations must never drag the threshold back above the
+        # fixed fraction the way 0.95 was left stranded above the real compaction
+        # point -- that is the failure this recalibration exists to prevent.
+        return max(int(window * 0.50), min(thresh, fixed))
+    return fixed                                    # fallback: fixed fraction (cold start, no data)
 
 
 def rearm_tokens(model: str = "", window: int = None) -> int:
@@ -272,12 +359,38 @@ def build_notes_directive(today: str) -> str:
         f"  - TODO.md = OPEN ITEMS ONLY. Stamp new items `({today})`. Check off or DELETE "
         "anything now done or obsolete. Give the precise next step + blockers, actionable cold.\n"
         "  - Any other notes that drifted (README, relevant memory/ files).\n"
+        "  - CROSS-PROJECT CATCH: if something you learned this session clearly generalizes "
+        "BEYOND this project (a reusable API gotcha, a cross-project convention, a build/tooling "
+        "pattern), do NOT route it to a shared knowledge base from here — capture it under a "
+        "`## PROMOTION CANDIDATES` heading in LESSONS.md so it survives the reset, to be "
+        "promoted deliberately later (not under compaction pressure). That section is a "
+        "QUEUE, not a log: when items are eventually promoted, DELETE them from it and "
+        "record where each one landed in CHANGELOG.md — a 'these were all promoted' "
+        "receipt left in the queue reads as open work to the next reader.\n"
         "\n"
         "WRITING STANDARD: assume the reader is a brand-new person — or a fresh Claude with "
         "zero memory of this conversation — who must resume tomorrow and know EXACTLY what is "
         "true NOW. Be specific: real file paths, commands, IDs, decisions and their rationale, "
         "what works, what's half-finished, what's next. State facts only — never invent status "
         "you haven't verified.\n"
+        "\n"
+        "HANDOFF SHAPE (required — this is what a cold reader actually acts on; the standard "
+        "above is the goal, this is the form):\n"
+        "  - DEV_NOTES.md opens with a `READ THIS FIRST` block of named fields: branch + tip "
+        "SHA · merged to main? · pushed/deployed? · test-suite counts · the ONE thing blocking "
+        "progress. Fields, not prose — a fresh session gets the state in ten seconds.\n"
+        "  - Then an `Only a human can do` section: live checks needing real logins, taste "
+        "calls, open rulings awaiting a decision (name them, or the next session silently "
+        "re-decides them) — or the literal word `none`. Completed work is history; THIS is "
+        "the handoff.\n"
+        "  - Any merged / pushed / deployed claim needs git evidence gathered NOW (`git log`, "
+        "`git merge-base --is-ancestor`, `git status -sb` for unpushed commits) — never memory "
+        "or commit messages. A fresh context cannot see local-only commits; an unpushed one "
+        "simply vanishes from its view.\n"
+        "  - Name any dirty files that are NOT this session's work (another chat's or Codex's "
+        "in-progress edits) so the next session doesn't 'helpfully' commit them.\n"
+        "  - Cold-readable, NOT maximal: on a quiet session the block is five short lines and "
+        "`none`. If every pass grows verbose, this has overshot.\n"
         "\n"
         "When the notes are complete and saved, you may resume the original task."
     )
@@ -758,6 +871,7 @@ def handle_precompact(data: dict) -> None:
     project = _project_name(data)
     session_id = data.get("session_id", "")
     runtime = "codex" if _is_codex_payload(data) else "claude"
+    trigger = (data.get("trigger") or "").lower()
     snapshot_path = ""
     if runtime == "codex":
         try:
@@ -765,49 +879,187 @@ def handle_precompact(data: dict) -> None:
         except Exception:
             snapshot_path = ""
 
-    _log_compaction({
-        "ts": _now(), "event": "PreCompact", "trigger": data.get("trigger"),
-        "session_id": session_id, "project": project, "model": model,
-        "used_tokens": used, "window": window, "cwd": _session_cwd(data),
-        "runtime": runtime, "snapshot_path": snapshot_path,
-    })
+    # LEDGER IS AUTO-ONLY. A manual /compact is the user's OWN choice of when to
+    # compact — not where the system actually auto-compacts — so logging it would
+    # pollute the self-calibration ledger and the "when does compaction really
+    # happen" record. Only trigger=="auto" is logged. (The pending-notes flag and
+    # the Codex snapshot below still run for manual compactions too — those are
+    # protective, not numbers.)
+    if trigger == "auto":
+        _log_compaction({
+            "ts": _now(), "event": "PreCompact", "trigger": trigger,
+            "session_id": session_id, "project": project, "model": model,
+            "used_tokens": used, "window": window, "cwd": _session_cwd(data),
+            "runtime": runtime, "snapshot_path": snapshot_path,
+        })
     try:
         os.makedirs(STATE_DIR, exist_ok=True)
         with open(_pending_flag_path(session_id), "w", encoding="utf-8") as fh:
             fh.write(_now())
     except Exception:
         pass
+
     where = (" at ~%s context tokens" % format(used, ",")) if used else ""
     snapshot = (" Snapshot: %s" % snapshot_path) if snapshot_path else ""
-    print(json.dumps({
-        "systemMessage": "Auto-compaction fired%s in [%s] (%s) — context is being summarized; session detail may be lost.%s"
-                         % (where, project, model or "unknown", snapshot),
-    }))
+    if trigger == "auto":
+        print(json.dumps({
+            "systemMessage": "Auto-compaction fired%s in [%s] (%s) — context is being summarized; session detail may be lost.%s"
+                             % (where, project, model or "unknown", snapshot),
+        }))
+    else:
+        # A manual /compact destroys session detail exactly as thoroughly as an
+        # auto one. It stays OUT of the calibration ledger above (a user-chosen
+        # moment says nothing about where the runtime really compacts) -- but
+        # staying out of the ledger is not a reason to stay SILENT. Observed in
+        # real usage: 75% of manual compactions happened BELOW the watchdog
+        # threshold, so the watchdog never fired and this path printed nothing --
+        # the tool was mute for the way the user actually works. Protective output
+        # is unconditional; only the NUMBERS are auto-only.
+        print(json.dumps({
+            "systemMessage": "Manual /compact%s in [%s] (%s) — the fine detail of this session is about to be discarded. "
+                             "The watchdog does NOT force a notes pass on a manual compact. If this session did work worth "
+                             "keeping, run /update-notes BEFORE continuing; otherwise the next session starts cold.%s"
+                             % (where, project, model or "unknown", snapshot),
+        }))
+
+
+# PROMOTION CANDIDATES queue detection. The directive asks the agent to park
+# generalizable learnings under `## PROMOTION CANDIDATES` in LESSONS.md; at the
+# next SessionStart the hook nudges the agent to promote them. A queue that has
+# been dealt with is often annotated rather than emptied — agents write "all
+# promoted" or "EMPTY (all cleared <date>)" where the items used to be. Read
+# literally that is still text, so a naive "any text?" check nags forever and
+# the agent that tried to be tidy gets punished for it. Any of these markers on
+# a NON-item line clears the section.
+_PROMOTION_DONE_MARKERS = (
+    "empty", "cleared", "none remain", "no candidates", "no open candidates",
+    "nothing pending", "nothing open", "nothing left",
+    "all promoted", "already promoted", "promoted (", "promoted —", "promoted:",
+)
+_BULLETS = ("- ", "* ", "+ ")
+_CHECKED = ("- [x]", "* [x]", "+ [x]", "- ~~", "* ~~", "+ ~~")
+
+
+def _strip_html_comments(text: str) -> str:
+    """Drop <!-- ... --> spans, including unterminated ones. Pure string ops, no regex."""
+    out, rest = [], text
+    while True:
+        start = rest.find("<!--")
+        if start == -1:
+            out.append(rest)
+            return "".join(out)
+        out.append(rest[:start])
+        end = rest.find("-->", start + 4)
+        if end == -1:
+            return "".join(out)
+        rest = rest[end + 3:]
+
+
+def _is_list_item(line: str) -> bool:
+    """Markdown bullet or ordered item, allowing up to 3 leading spaces."""
+    s = line.lstrip(" ")
+    if len(line) - len(s) > 3:
+        return False
+    if s.startswith(_BULLETS):
+        return True
+    digits = 0
+    while digits < len(s) and s[digits].isdigit():
+        digits += 1
+    return digits > 0 and s[digits:digits + 2] in (". ", ") ")
+
+
+def _promotion_queue_is_pending(body: str) -> bool:
+    """True only when the PROMOTION CANDIDATES body holds work still to do.
+
+    Rules, in order: HTML comments never count (that is where a keep-this-empty
+    note belongs). A done-marker on a non-item line clears the whole section.
+    Items checked off or struck through do not count. Prose with no list items at
+    all is a receipt, not a queue. What survives — at least one live, unchecked
+    item — nags. A done-word INSIDE an item (e.g. "- the empty-state UI pattern")
+    is deliberately not a clear; only status lines can silence the queue.
+    """
+    lines = [ln.strip() for ln in _strip_html_comments(body or "").splitlines()]
+    live = 0
+    for line in lines:
+        if not line:
+            continue
+        if not _is_list_item(line):
+            # A status/prose line. If it declares the queue done, believe it.
+            low = line.lower()
+            if any(m in low for m in _PROMOTION_DONE_MARKERS):
+                return False
+            continue
+        if line.lower().startswith(_CHECKED):
+            continue
+        live += 1
+    return live > 0
+
+
+def _pending_promotion_note(data: dict) -> str:
+    """If this project's LESSONS.md has a PROMOTION CANDIDATES section with live
+    items (captured by the watchdog directive at a past compaction), return a
+    one-line nudge to promote them. Runtime-agnostic; never raises."""
+    try:
+        proj = _session_cwd(data)
+        if not proj:
+            return ""
+        for cand in (os.path.join(proj, "LESSONS.md"),
+                     os.path.join(proj, "memory", "LESSONS.md")):
+            if not os.path.isfile(cand):
+                continue
+            with open(cand, encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+            idx = text.lower().find("## promotion candidates")
+            if idx == -1:
+                continue
+            after = text[idx + len("## promotion candidates"):]
+            nxt = after.find("\n## ")
+            body = (after if nxt == -1 else after[:nxt])
+            if not _promotion_queue_is_pending(body):
+                continue
+            return ("NOTE: this project's LESSONS.md has unpromoted PROMOTION "
+                    "CANDIDATES (reusable cross-project discoveries captured at a past "
+                    "compaction). Promote them deliberately to your shared/team knowledge "
+                    "base, then DELETE the promoted items from that section — record where "
+                    "each one landed in CHANGELOG.md instead, so the queue itself goes back "
+                    "to holding only open work.")
+        return ""
+    except Exception:
+        return ""
 
 
 def handle_session_start(data: dict) -> None:
+    # Speak up if THIS session was compacted/resumed (primary signal is the
+    # per-session `source`; the per-session flag is a same-session backstop), OR
+    # if this project has pending cross-project PROMOTION CANDIDATES to promote.
     source = (data.get("source") or "").lower()
     flag = _pending_flag_path(data.get("session_id", ""))
-    if source not in ("compact", "resume") and not os.path.isfile(flag):
-        return
+    compacted = source in ("compact", "resume") or os.path.isfile(flag)
     try:
         if os.path.isfile(flag):
             os.remove(flag)
     except Exception:
         pass
-    context = (
-        "This session was just compacted or resumed — fine detail from earlier may "
-        "have been lost. Before continuing, open this project's DEV_NOTES.md, "
-        "CHANGELOG.md, LESSONS.md and TODO.md (project root or memory/) and confirm "
-        "they reflect the true current state; finish any notes that were left incomplete."
-    )
-    latest_snapshot = _latest_codex_snapshot_path(data)
-    if latest_snapshot:
-        context += " Also read the Codex continuity snapshot at %s." % latest_snapshot
+    parts = []
+    if compacted:
+        parts.append(
+            "This session was just compacted or resumed — fine detail from earlier may "
+            "have been lost. Before continuing, open this project's DEV_NOTES.md, "
+            "CHANGELOG.md, LESSONS.md and TODO.md (project root or memory/) and confirm "
+            "they reflect the true current state; finish any notes that were left incomplete."
+        )
+        latest_snapshot = _latest_codex_snapshot_path(data)
+        if latest_snapshot:
+            parts.append("Also read the Codex continuity snapshot at %s." % latest_snapshot)
+    promo = _pending_promotion_note(data)
+    if promo:
+        parts.append(promo)
+    if not parts:
+        return
     print(json.dumps({
         "hookSpecificOutput": {
             "hookEventName": "SessionStart",
-            "additionalContext": context,
+            "additionalContext": " ".join(parts),
         }
     }))
 

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Update Notes"
+  short_description: "Refresh continuity docs on demand"
+  default_prompt: "Use $update-notes to refresh this project's continuity docs."
