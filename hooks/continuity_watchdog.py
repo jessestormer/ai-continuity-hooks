@@ -16,7 +16,9 @@ TODO) fully up to date while the detail still exists.
                   notes" flag for the next start and — for AUTO compactions only —
                   logs the real compaction size to the calibration ledger. A manual
                   /compact still sets the flag (and the Codex snapshot) but is not
-                  logged: it reflects the user's choice, not the real cap.
+                  logged: it reflects the user's choice, not the real cap. It does
+                  still print a warning, because a manual compaction discards detail
+                  just as thoroughly -- only the NUMBERS are auto-only.
   SessionStart -> If this session was just resumed/compacted, injects a reminder
                   to verify/finish the notes before continuing.
 
@@ -68,11 +70,25 @@ def window_for_model(model: str, observed_used: int = 0) -> int:
 
 # TRIGGER FRACTION per window class. Auto-compaction fires near the FULL window,
 # so leave enough headroom to actually write the notes (~40-50k tokens):
-#   1M window   -> 0.95  (fire ~950k, ~50k of room)
+#   1M window   -> 0.88  (fire ~880k, below the band where compaction really fires)
 #   200k window -> 0.80  (fire ~160k, ~40k of room; 0.95 would leave too little)
-WATCHDOG_PCT_1M   = 0.95
+#
+# RECALIBRATION (2026-08). WATCHDOG_PCT_1M was 0.95, measured back when 1M models
+# auto-compacted at ~1,000k. It went stale and silently missed real compactions:
+# auto points observed in real usage came in at 920,309 (92.0%), 932,349 (93.2%)
+# and 925,452 (92.5%). A 950k threshold sits ABOVE all three, so the watchdog
+# could never fire first. 0.88 (~880k) sits below the lowest observed point with
+# ~40k of margin -- and matches what self-calibration itself computed on the same
+# data. Re-check this number periodically: it is a fact about vendor behavior,
+# and vendor behavior drifts.
+WATCHDOG_PCT_1M   = 0.88
 WATCHDOG_PCT_200K = 0.80
 REARM_PCT         = 0.50   # re-arm once context drops back below this fraction
+
+# THE ERROR HERE IS ASYMMETRIC -- bias every estimate DOWNWARD. Firing too early
+# costs one redundant notes pass. Firing too late costs the whole session's
+# detail, which is the only thing this tool exists to prevent. Whenever the two
+# directions trade off, take the earlier fire.
 
 # SELF-CALIBRATION (optional, on by default). The token count at which Claude
 # Code auto-compacts is NOT fixed — it varies by model and has been observed to
@@ -84,10 +100,21 @@ REARM_PCT         = 0.50   # re-arm once context drops back below this fraction
 # the same window class as the current model, and only recent history (so it
 # follows drift). Falls back to the fixed fraction until there's enough data
 # (a fresh install has none). Disable with env NOTES_WATCHDOG_AUTOCAL=0.
-AUTOCAL_LOOKBACK_DAYS = 14      # only consider auto-compactions from the last N days
-AUTOCAL_MIN_SAMPLES   = 3       # need at least this many recent points before trusting the estimate
+AUTOCAL_LOOKBACK_DAYS = 14      # Codex default: it compacts often, so 14 days always has data
+AUTOCAL_MIN_SAMPLES   = 3       # Codex default
 AUTOCAL_ANCHOR_PCT    = 0.15    # anchor at the 15th percentile of recent points (robust to a lone low outlier)
 AUTOCAL_RUNWAY        = 50_000  # fire this far below the anchor, leaving room to finish the notes pass (Claude-sized)
+
+# CLAUDE CODE GATES (2026-08). Self-calibration was INERT on the Claude Code side
+# and nothing revealed it. It needed 3 auto-compactions inside 14 days; ordinary
+# usage spread across projects produces 1-2, so `compaction_estimate()` returned
+# None essentially always and the code silently ran the fixed fallback it exists
+# to replace. The math was never wrong -- the precondition was simply never
+# checked against the real event RATE. Claude Code therefore gets its own, looser
+# gates. Codex keeps 3/14 (it genuinely compacts that often); these are
+# runtime-gated so Codex physics are untouched.
+CLAUDE_AUTOCAL_LOOKBACK_DAYS = 45   # wide enough that ordinary Claude Code usage actually feeds it
+CLAUDE_AUTOCAL_MIN_SAMPLES   = 2    # two real observations beat one stale constant
 # Codex windows are much smaller (~258k observed), where a flat 50k runway would
 # eat a fifth of the window. Codex scales the runway to a fraction of its window
 # instead, with a floor so it never gets too tight to write the notes.
@@ -116,6 +143,31 @@ def _autocal_off() -> bool:
     return os.environ.get("NOTES_WATCHDOG_AUTOCAL", "1").strip().lower() in ("0", "false", "no")
 
 
+def _autocal_lookback_days(runtime: str = "claude") -> int:
+    return AUTOCAL_LOOKBACK_DAYS if runtime == "codex" else CLAUDE_AUTOCAL_LOOKBACK_DAYS
+
+
+def _autocal_min_samples(runtime: str = "claude") -> int:
+    return AUTOCAL_MIN_SAMPLES if runtime == "codex" else CLAUDE_AUTOCAL_MIN_SAMPLES
+
+
+def _vendor_compact_budget() -> int:
+    """Claude Code auto-compaction is now a TOKEN BUDGET, not a percentage.
+
+    When CLAUDE_CODE_AUTO_COMPACT_WINDOW is set, compaction fires at that token
+    count regardless of the model's real window -- and the status line still
+    shows a percentage of the FULL window, so a percentage-based threshold is
+    meaningless in that configuration. Read the budget and aim below it.
+    Returns 0 when unset or unparseable. (Documented range 100k-1M, plain int.)
+    """
+    raw = (os.environ.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW") or "").strip()
+    if raw.isdigit():
+        val = int(raw)
+        if 1_000 <= val <= 10_000_000:
+            return val
+    return 0
+
+
 def _percentile(sorted_vals: list, pct: float) -> int:
     if not sorted_vals:
         return 0
@@ -142,7 +194,7 @@ def _recent_auto_points(window: int, runtime: str = "claude") -> list:
     reports the context window directly in token_count events.
     """
     try:
-        cutoff = datetime.datetime.now() - datetime.timedelta(days=AUTOCAL_LOOKBACK_DAYS)
+        cutoff = datetime.datetime.now() - datetime.timedelta(days=_autocal_lookback_days(runtime))
     except Exception:
         return []
     pts = []
@@ -188,7 +240,7 @@ def compaction_estimate(window: int, runtime: str = "claude"):
     if _autocal_off():
         return None
     pts = _recent_auto_points(window, runtime)
-    if len(pts) < AUTOCAL_MIN_SAMPLES:
+    if len(pts) < _autocal_min_samples(runtime):
         return None
     pts.sort()
     return _percentile(pts, AUTOCAL_ANCHOR_PCT)
@@ -211,11 +263,29 @@ def watchdog_tokens(model: str = "", window: int = None, runtime: str = "claude"
         window = window_for_model(model)
     if os.environ.get("NOTES_WATCHDOG_PCT"):        # explicit fraction override beats calibration
         return int(window * watchdog_pct(window))
+    fixed = int(window * watchdog_pct(window))      # the fixed fraction for this window class
+    runway = _autocal_runway(window, runtime)
+
+    # VENDOR TOKEN BUDGET beats everything. If an explicit auto-compact window is
+    # configured, compaction fires THERE, so aim below it no matter what a
+    # percentage of the model window would say. Claude Code only -- Codex has no
+    # such knob, and its threshold must stay exactly as it was.
+    if runtime != "codex":
+        budget = _vendor_compact_budget()
+        if budget and budget < window:
+            fixed = min(fixed, max(int(budget * 0.50), budget - runway))
+
     est = compaction_estimate(window, runtime)      # data-driven: aim just below the real compaction point
     if est is not None:
-        thresh = est - _autocal_runway(window, runtime)
-        return max(int(window * 0.50), min(thresh, int(window * 0.95)))   # sanity clamp
-    return int(window * watchdog_pct(window))       # fallback: fixed fraction (cold start, no data)
+        thresh = est - runway
+        if runtime == "codex":
+            return max(int(window * 0.50), min(thresh, int(window * 0.95)))   # Codex physics unchanged
+        # CLAUDE CODE: the estimate may only pull the threshold DOWN, never up.
+        # Stale-high observations must never drag the threshold back above the
+        # fixed fraction the way 0.95 was left stranded above the real compaction
+        # point -- that is the failure this recalibration exists to prevent.
+        return max(int(window * 0.50), min(thresh, fixed))
+    return fixed                                    # fallback: fixed fraction (cold start, no data)
 
 
 def rearm_tokens(model: str = "", window: int = None) -> int:
@@ -829,11 +899,26 @@ def handle_precompact(data: dict) -> None:
     except Exception:
         pass
 
+    where = (" at ~%s context tokens" % format(used, ",")) if used else ""
+    snapshot = (" Snapshot: %s" % snapshot_path) if snapshot_path else ""
     if trigger == "auto":
-        where = (" at ~%s context tokens" % format(used, ",")) if used else ""
-        snapshot = (" Snapshot: %s" % snapshot_path) if snapshot_path else ""
         print(json.dumps({
             "systemMessage": "Auto-compaction fired%s in [%s] (%s) — context is being summarized; session detail may be lost.%s"
+                             % (where, project, model or "unknown", snapshot),
+        }))
+    else:
+        # A manual /compact destroys session detail exactly as thoroughly as an
+        # auto one. It stays OUT of the calibration ledger above (a user-chosen
+        # moment says nothing about where the runtime really compacts) -- but
+        # staying out of the ledger is not a reason to stay SILENT. Observed in
+        # real usage: 75% of manual compactions happened BELOW the watchdog
+        # threshold, so the watchdog never fired and this path printed nothing --
+        # the tool was mute for the way the user actually works. Protective output
+        # is unconditional; only the NUMBERS are auto-only.
+        print(json.dumps({
+            "systemMessage": "Manual /compact%s in [%s] (%s) — the fine detail of this session is about to be discarded. "
+                             "The watchdog does NOT force a notes pass on a manual compact. If this session did work worth "
+                             "keeping, run /update-notes BEFORE continuing; otherwise the next session starts cold.%s"
                              % (where, project, model or "unknown", snapshot),
         }))
 
