@@ -7,7 +7,7 @@
 &nbsp;![Python](https://img.shields.io/badge/python-3.x-blue)
 &nbsp;![Dependencies](https://img.shields.io/badge/dependencies-none%20%28stdlib%29-brightgreen)
 
-Small, fail-safe hooks that stop AI coding agents from **losing your work to a context reset**. The watchdog supports both Claude Code and Codex; the local-time injector and `/update-notes` command are Claude Code extras. Register the hook in the agent config you use, then let it force a notes pass before compaction eats the details.
+Small, fail-safe hooks that help preserve work across context resets. Claude Code can trigger a notes pass before auto-compaction. Codex saves a bounded local snapshot at compaction without interrupting the turn. You can refresh project notes on demand in either agent.
 
 Built and battle-tested in a real Claude Code workflow. Every component is fail-safe: if anything goes wrong, the hook exits cleanly and your session is never broken.
 
@@ -19,15 +19,17 @@ Long Claude Code and Codex sessions hit **auto-compaction** — the conversation
 
 On top of that, Claude's sense of **"today's date"** drifts: the date is injected once at session start, so in a long/resumed session it goes stale, and in the evening it can be a full day off (UTC vs local). Result: notes and commits stamped with the wrong date.
 
-The watchdog fixes compaction loss for both agents; the Claude Code extras also fix date drift:
+The two runtimes handle continuity differently:
 
 | Component | Type | What it does |
 |---|---|---|
-| **`continuity_watchdog.py`** | Stop / PreCompact / SessionStart hook | Right before the window fills, **blocks the turn** and forces the agent to update your project notes while the detail still exists. Supports Claude Code and Codex with separate runtime detection, calibration ledgers, and Codex snapshots. |
+| **`continuity_watchdog.py`** | Claude Code: Stop / PreCompact / SessionStart | Requests a notes pass at the Stop threshold, warns on manual compaction, and provides a bounded recovery reminder after compaction. |
+| **`continuity_watchdog.py`** | Codex: PreCompact only | Passively saves a bounded local snapshot and logs auto-compactions. No forced Stop, early notes nudge, or automatic reread after compaction. |
 | **`inject_local_time.py`** | UserPromptSubmit hook | Injects the **real local date/time** into context — throttled (on session start, on a date rollover, else ~every 2h; **not** every message) — so Claude never guesses the date. |
-| **`update-notes.md`** | Slash command (`/update-notes`) | Run the same thorough notes pass **on demand**, any time. |
+| **`update-notes.md`** | Claude Code command (`/update-notes`) | Refresh project continuity notes on demand. |
+| **`update-notes`** | Codex skill (`$update-notes`) | Refresh project continuity notes on demand, without hook registration. |
 
-Use all three, or just the one you want — they're independent.
+Install only the hooks and notes tools you need.
 
 ---
 
@@ -41,6 +43,8 @@ AI Continuity Hooks/
 │   └── inject_local_time.py   <- Claude Code live-date injector
 ├── commands/
 │   └── update-notes.md        <- Claude Code /update-notes slash command
+├── .agents/skills/
+│   └── update-notes/          <- Codex $update-notes skill
 ├── settings.snippet.json      <- Claude Code hooks block to merge into settings.json
 ├── codex.hooks.snippet.json   <- Codex hooks block to merge into hooks.json
 └── tests/                     <- runtime-boundary regression tests
@@ -105,11 +109,40 @@ If you already have a `"hooks"` key, add these four event arrays **into** it —
 
 You **must** start a fresh session after editing `settings.json` — a session that's already open will **not** reload hook config, so testing in it will look like the install failed.
 
-### Optional: register the watchdog in Codex
+### Codex: register PreCompact only
 
-Codex has its own hooks file, `~/.codex/hooks.json`. Merge in the `Stop`, `PreCompact`, and `SessionStart` entries from `codex.hooks.snippet.json`, and point each command at your installed `hooks/continuity_watchdog.py`.
+Codex-only installs can skip the Claude Code steps above. Merge **only** the `PreCompact` registration into the existing `hooks` object in `~/.codex/hooks.json`. Point its command at an absolute path to `hooks/continuity_watchdog.py` and append **`--codex`** after the script path:
 
-Codex-specific behavior is intentionally isolated: Codex calibration writes to `.claude/state/compaction_log.codex.jsonl`, while Claude Code keeps `.claude/state/compaction_log.jsonl`. On Codex `PreCompact`, the hook also writes a project-local snapshot under `.codex/continuity/` because that event cannot rely on visible stdout.
+```json
+{
+  "hooks": {
+    "PreCompact": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"/absolute/path/to/ai-continuity-hooks/hooks/continuity_watchdog.py\" --codex",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+On Windows, use `python` and JSON-escape the backslashes and quotes in the command. Keep `--codex` even if the usual transcript location works: it explicitly selects the Codex runtime, including with custom log locations. Legacy auto-detection depends on a recognizable Codex transcript path or telemetry; do not rely on it when either may be unavailable.
+
+**Upgrading from v2.0.0:** Remove this watchdog's legacy `Stop` and `SessionStart` commands from your Codex hooks configuration. Replace its existing `PreCompact` command with the one above rather than registering it twice. Merging the new snippet does not remove old entries. Leave unrelated hooks and Claude Code's registrations alone, then start a fresh Codex session.
+
+Review and trust the new or changed hook before testing it. See [Codex hook setup and trust](https://learn.chatgpt.com/docs/hooks#review-and-trust-hooks).
+
+On manual and automatic compaction, Codex writes a project-local snapshot under `.codex/continuity/`, capped at 16,000 characters. Tool calls are represented by tool name only; arguments are not included as tool-call fields. Only automatic compactions are recorded in `.claude/state/compaction_log.codex.jsonl`. The parser uses current request usage (`last_token_usage`), never cumulative `total_token_usage` as a fallback. Codex does not automatically read the snapshot or project notes after compaction. Start with the compacted conversation summary and consult the snapshot manually only if you need to fill a specific gap.
+
+### Codex: optional manual notes skill
+
+Run `$update-notes` from this checkout, or copy the whole [`update-notes` skill folder](.agents/skills/update-notes/) to `$HOME/.agents/skills/update-notes/` for use across projects. The skill uses the current project's own notes and conventions. It does not require hooks or run on compaction.
 
 ### 4. Verify
 
@@ -118,10 +151,11 @@ Codex-specific behavior is intentionally isolated: Codex calibration writes to `
   - Windows (PowerShell): `'{}' | python "$env:USERPROFILE\.claude\hooks\inject_local_time.py"`
 
   In a live session the `[REAL LOCAL CLOCK ...]` line appears on the first prompt (and again after a midnight rollover / every ~2h — throttled, not every message).
-- **Watchdog** — it only fires once a session is **already past ~50% of the model's window** (the re-arm floor), so you can't demo it on a brand-new chat by lowering the fire threshold alone. To force a fire cold, drop BOTH the fire threshold and the re-arm floor for one session:
-  - macOS/Linux: `NOTES_WATCHDOG_TOKENS=1 NOTES_WATCHDOG_REARM_TOKENS=0 claude` — the next Stop triggers the notes pass.
-  - Windows (PowerShell): `$env:NOTES_WATCHDOG_TOKENS=1; $env:NOTES_WATCHDOG_REARM_TOKENS=0; claude` (later unset with `Remove-Item Env:NOTES_WATCHDOG_TOKENS,Env:NOTES_WATCHDOG_REARM_TOKENS`).
-- **Command:** type `/update-notes` in any project.
+- **Claude Code watchdog** — to test the first Stop in a disposable Claude Code session, lower the threshold for that session:
+  - macOS/Linux: `NOTES_WATCHDOG_TOKENS=1 claude` — the first Stop with usage triggers the notes pass.
+  - Windows (PowerShell): `$env:NOTES_WATCHDOG_TOKENS=1; claude` (later unset with `Remove-Item Env:NOTES_WATCHDOG_TOKENS`).
+- **Codex watchdog:** With the updated hook and only its PreCompact registration installed, compact a disposable session. Check for a bounded local snapshot and no recovery prompt. A manual compaction should not add a ledger row; an automatic one should add a row to the Codex ledger only.
+- **Manual notes:** Invoke `/update-notes` in Claude Code or `$update-notes` in Codex.
 
 ---
 
@@ -130,12 +164,16 @@ Codex-specific behavior is intentionally isolated: Codex calibration writes to `
 All in the **TUNABLES** block at the top of `continuity_watchdog.py`:
 
 - **Where it runs** — `WATCHDOG_ROOT`: empty = every project (default); set a path to confine it to one tree. (Env: `CONTINUITY_WATCHDOG_ROOT`.)
-- **When it fires (self-calibrating, default)** — the watchdog reads its own runtime-specific compaction log (`compaction_log.jsonl` for Claude Code, `compaction_log.codex.jsonl` for Codex) and fires just below where auto-compaction is *actually* happening lately (auto-trigger events only, recent history, matched by window), so it tracks drift instead of going stale. Tunables: `AUTOCAL_LOOKBACK_DAYS` / `AUTOCAL_MIN_SAMPLES` / `AUTOCAL_ANCHOR_PCT` / `AUTOCAL_RUNWAY`. Until a project has logged a few auto-compactions it falls back to the fixed fractions `WATCHDOG_PCT_1M` / `WATCHDOG_PCT_200K`. Force a fixed threshold with env `NOTES_WATCHDOG_PCT` (a fraction) or `NOTES_WATCHDOG_TOKENS` (an absolute count); turn calibration off entirely with `NOTES_WATCHDOG_AUTOCAL=0`.
-- **Re-arm floor** — `REARM_PCT` (0.50): after firing, the watchdog stays silent — and won't fire at all — until context drops below this fraction of the window. This is why a fresh, low-token chat can't trigger it even with `NOTES_WATCHDOG_TOKENS=1`. Override with env `NOTES_WATCHDOG_REARM_PCT`, or `NOTES_WATCHDOG_REARM_TOKENS` (set to `0` to allow an immediate test fire).
-- **Model windows** — `window_for_model()`: edit the name list / sizes if your models differ.
+- **Claude Code Stop threshold** — the fixed fallback is 88% for a 1M window and 80% for a 200K window. The default threshold leaves room below a lower custom `CLAUDE_CODE_AUTO_COMPACT_WINDOW` budget. Calibration uses at least two matching automatic-compaction samples from the past 45 days in `.claude/state/compaction_log.jsonl`; it can lower the resulting threshold but cannot raise it. Explicit watchdog overrides are `NOTES_WATCHDOG_PCT` (fraction) and `NOTES_WATCHDOG_TOKENS` (absolute count). Disable calibration with `NOTES_WATCHDOG_AUTOCAL=0`.
+- **Claude Code re-arm floor** — `REARM_PCT` defaults to 0.50. After a notes prompt, the watchdog re-arms when compaction finishes or context drops below both the floor and the fire threshold. Override the floor with `NOTES_WATCHDOG_REARM_PCT` or `NOTES_WATCHDOG_REARM_TOKENS`.
+- **Claude Code model windows** — `window_for_model()`: edit the name list / sizes if your models differ.
 - **What notes get written** — `build_notes_directive()`: this is just text. Rewrite it to match YOUR doc names and standards (it's the easiest thing to repurpose).
 
 The date hook is throttled (session-start + date-change + every ~2h). Tune the interval with the `LOCAL_TIME_REFRESH_SECONDS` env var (e.g. `0` to inject every turn, `21600` for 6h). To restrict it to one project, gate on `os.getcwd()` at the top of `inject_local_time.py`.
+
+### Claude Code compaction and recovery
+
+A manual `/compact` warns that session detail may be lost but does not add a calibration sample. Run `/update-notes` before a manual compaction when you need to preserve details. After compaction, the SessionStart recovery reminder runs at most once for the pending compaction. It starts from the compacted conversation summary. If a detail is missing, it points to only the `READ THIS FIRST` handoff in `DEV_NOTES.md` (at most 40 lines or 4,000 characters), then a specific section only if still needed. It does not ask for full project history or another full notes pass.
 
 ---
 
@@ -156,8 +194,9 @@ The watchdog's real trick is the **Stop-hook block**: any "do X before the turn 
 
 - **Never breaks a session.** Every hook is wrapped to exit 0 on any error. Worst case, it does nothing.
 - **No network, no external deps.** Pure Python standard library. Reads only your local transcript; writes runtime state to `.claude/state/` and, for Codex PreCompact snapshots, `.codex/continuity/`.
-- **Loop-safe.** The watchdog won't re-block a stop it triggered (`stop_hook_active` guard) and fires once per fill-cycle.
-- **Uninstall:** delete the hook entries from `~/.claude/settings.json` and/or `~/.codex/hooks.json` (and optionally the copied files from `~/.claude/hooks` and `~/.claude/commands`). Per-project `.claude/state/` and `.codex/continuity/` folders can be removed any time.
+- **Loop-safe.** Claude Code's watchdog won't re-block a stop it triggered (`stop_hook_active` guard) and fires once per fill-cycle. Codex does not block stops.
+- **Local session data.** Snapshots include recent conversation text and can contain sensitive information. Add `.codex/continuity/` and `.claude/state/` to each project's ignore rules before enabling the hooks; this repo's ignore rules do not apply to other projects. Review snapshots before sharing.
+- **Uninstall:** delete this kit's hook entries from `~/.claude/settings.json` and/or `~/.codex/hooks.json`. Remove any copies of the scripts, command, or skill you installed. Per-project watchdog state and snapshots in `.claude/state/` and `.codex/continuity/` are optional to retain.
 
 ---
 

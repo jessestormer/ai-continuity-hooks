@@ -2,26 +2,12 @@
 """
 continuity_watchdog.py  -  "before the context window fills and resets, write the notes"
 
-A single hook script wired to three events for Claude Code and Codex. Its job:
-stop valuable session detail from vanishing when the agent auto-compacts
-(summarizes) a long conversation. Right before the window fills, it FORCES the
-agent to bring the project's continuity docs (DEV_NOTES / CHANGELOG / LESSONS /
-TODO) fully up to date while the detail still exists.
+Claude Code: Stop requests notes once per fill cycle. PreCompact records
+automatic compactions for calibration and leaves a per-session marker.
+SessionStart consumes that marker for one short, optional recovery reminder.
 
-  Stop         -> WATCHDOG. When context-in-use crosses a fraction of the model's
-                  window, it BLOCKS the stop and makes the agent update the notes
-                  before it is allowed to finish the turn.
-  PreCompact   -> BACKSTOP. Fires right before a compaction; it can't make the agent
-                  work (the turn is over), so it logs the real compaction size and
-                  drops a per-session "verify your notes" flag for the next start.
-  SessionStart -> If this session was just resumed/compacted, injects a reminder
-                  to verify/finish the notes before continuing.
-
-WHY IT WORKS: the agent cannot reliably see how close it is to auto-compaction,
-and its own sense of "I should write notes now" is unreliable. A Stop hook CAN
-read the real token count from the transcript and block the turn, turning
-"please remember to write notes" into something the harness enforces, not
-something left to the model's judgement.
+Codex: PreCompact captures local evidence without blocking or injecting
+instructions. Write notes on demand; never reload project history automatically.
 
 DESIGN RULES
   * NEVER breaks a session: any error -> exit 0, no block.
@@ -34,9 +20,10 @@ See README.md for install. Edit the TUNABLES block below to taste.
 
 import json
 import os
-import shutil
+import stat
 import sys
 import datetime
+import tempfile
 
 # ===========================================================================
 # TUNABLES — the knobs you are most likely to change
@@ -65,9 +52,9 @@ def window_for_model(model: str, observed_used: int = 0) -> int:
 
 # TRIGGER FRACTION per window class. Auto-compaction fires near the FULL window,
 # so leave enough headroom to actually write the notes (~40-50k tokens):
-#   1M window   -> 0.95  (fire ~950k, ~50k of room)
+#   1M window   -> 0.88  (fire ~880k, before compaction in observed runs)
 #   200k window -> 0.80  (fire ~160k, ~40k of room; 0.95 would leave too little)
-WATCHDOG_PCT_1M   = 0.95
+WATCHDOG_PCT_1M   = 0.88
 WATCHDOG_PCT_200K = 0.80
 REARM_PCT         = 0.50   # re-arm once context drops back below this fraction
 
@@ -83,6 +70,8 @@ REARM_PCT         = 0.50   # re-arm once context drops back below this fraction
 # (a fresh install has none). Disable with env NOTES_WATCHDOG_AUTOCAL=0.
 AUTOCAL_LOOKBACK_DAYS = 14      # only consider auto-compactions from the last N days
 AUTOCAL_MIN_SAMPLES   = 3       # need at least this many recent points before trusting the estimate
+CLAUDE_AUTOCAL_LOOKBACK_DAYS = 45
+CLAUDE_AUTOCAL_MIN_SAMPLES = 2
 AUTOCAL_ANCHOR_PCT    = 0.15    # anchor at the 15th percentile of recent points (robust to a lone low outlier)
 AUTOCAL_RUNWAY        = 50_000  # fire this far below the anchor, leaving room to finish the notes pass
 
@@ -134,7 +123,8 @@ def _recent_auto_points(window: int, runtime: str = "claude") -> list:
     reports the context window directly in token_count events.
     """
     try:
-        cutoff = datetime.datetime.now() - datetime.timedelta(days=AUTOCAL_LOOKBACK_DAYS)
+        days = CLAUDE_AUTOCAL_LOOKBACK_DAYS if runtime == "claude" else AUTOCAL_LOOKBACK_DAYS
+        cutoff = datetime.datetime.now() - datetime.timedelta(days=days)
     except Exception:
         return []
     pts = []
@@ -180,10 +170,20 @@ def compaction_estimate(window: int, runtime: str = "claude"):
     if _autocal_off():
         return None
     pts = _recent_auto_points(window, runtime)
-    if len(pts) < AUTOCAL_MIN_SAMPLES:
+    minimum = CLAUDE_AUTOCAL_MIN_SAMPLES if runtime == "claude" else AUTOCAL_MIN_SAMPLES
+    if len(pts) < minimum:
         return None
     pts.sort()
     return _percentile(pts, AUTOCAL_ANCHOR_PCT)
+
+
+def _claude_compact_budget() -> int:
+    raw = os.environ.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "").strip().lower()
+    try:
+        budget = int(float(raw[:-1]) * 1_000) if raw.endswith("k") else int(raw)
+    except (OverflowError, ValueError):
+        return 0
+    return budget if budget >= 100_000 else 0
 
 
 def watchdog_tokens(model: str = "", window: int = None, runtime: str = "claude") -> int:
@@ -194,11 +194,18 @@ def watchdog_tokens(model: str = "", window: int = None, runtime: str = "claude"
         window = window_for_model(model)
     if os.environ.get("NOTES_WATCHDOG_PCT"):        # explicit fraction override beats calibration
         return int(window * watchdog_pct(window))
-    est = compaction_estimate(window, runtime)      # data-driven: aim just below the real compaction point
+    fixed = int(window * watchdog_pct(window))
+    budget = _claude_compact_budget() if runtime == "claude" else 0
+    if budget and budget <= window:
+        fixed = min(fixed, max(budget // 2, budget - AUTOCAL_RUNWAY))
+    est = compaction_estimate(window, runtime)
     if est is not None:
         thresh = est - AUTOCAL_RUNWAY
-        return max(int(window * 0.50), min(thresh, int(window * 0.95)))   # sanity clamp
-    return int(window * watchdog_pct(window))       # fallback: fixed fraction (cold start, no data)
+        if runtime == "claude":
+            # The floor must never lift the threshold above a configured budget.
+            return min(fixed, max(window // 2, thresh))
+        return max(window // 2, min(thresh, int(window * 0.95)))
+    return fixed
 
 
 def rearm_tokens(model: str = "", window: int = None) -> int:
@@ -225,10 +232,10 @@ STATE_DIR = ""
 # stdout, so the hook writes a durable project-local snapshot before compaction.
 CODEX_CONTINUITY_SUBDIR = os.path.join(".codex", "continuity")
 CODEX_SNAPSHOT_MAX_BYTES = 2 * 1024 * 1024
-CODEX_SNAPSHOT_MAX_MESSAGES = 40
-CODEX_SNAPSHOT_MAX_TOOLS = 40
-CODEX_SNAPSHOT_TEXT_LIMIT = 120_000
-CODEX_FIELD_TEXT_LIMIT = 6_000
+CODEX_SNAPSHOT_MAX_MESSAGES = 8
+CODEX_SNAPSHOT_MAX_TOOLS = 8
+CODEX_SNAPSHOT_TEXT_LIMIT = 16_000
+CODEX_FIELD_TEXT_LIMIT = 1_500
 
 
 # ===========================================================================
@@ -341,7 +348,7 @@ def _transcript_has_codex_token_count(transcript_path: str) -> bool:
     if not transcript_path or not os.path.isfile(transcript_path):
         return False
     try:
-        for line in _tail_bytes(transcript_path, 256 * 1024).splitlines():
+        for line in _tail_bytes(transcript_path).splitlines():
             line = line.strip()
             if not line:
                 continue
@@ -361,11 +368,12 @@ def _is_codex_payload(data: dict) -> bool:
     """Return True only on Codex-specific evidence.
 
     Do not key on generic fields like `model`, and do not trust CODEX_HOME alone;
-    either can exist in another runtime. The Codex side of the boundary is the
-    transcript path or Codex token-count telemetry.
+    either can exist in another runtime. Prefer the explicit registration flag;
+    legacy registrations require a Codex transcript path or token telemetry.
     """
     transcript = data.get("transcript_path") or ""
-    return _is_codex_sessions_path(transcript) or _transcript_has_codex_token_count(transcript)
+    return ("--codex" in sys.argv[1:] or _is_codex_sessions_path(transcript)
+            or _transcript_has_codex_token_count(transcript))
 
 
 def _int_value(value, default: int = 0) -> int:
@@ -407,6 +415,7 @@ def _usage_summary(transcript_path: str, model_hint: str = ""):
 
     claude_samples = []   # (used, model) per assistant usage block, in order
     codex_samples = []    # (used, window) per token_count event, in order
+    codex_seen = False
 
     for line in _tail_bytes(transcript_path).splitlines():
         line = line.strip()
@@ -420,10 +429,13 @@ def _usage_summary(transcript_path: str, model_hint: str = ""):
         payload = ev.get("payload") if isinstance(ev, dict) else None
         if isinstance(payload, dict) and payload.get("type") == "token_count":
             info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
-            usage = info.get("last_token_usage") or info.get("total_token_usage") or {}
+            codex_seen = True
+            usage = info.get("last_token_usage") or {}
             used = _codex_usage_total(usage)
             if used:
                 codex_samples.append((used, _int_value(info.get("model_context_window"))))
+            else:
+                codex_samples.clear()
             continue
 
         msg = ev.get("message") if isinstance(ev, dict) else None
@@ -438,7 +450,7 @@ def _usage_summary(transcript_path: str, model_hint: str = ""):
         peak_current = max((used for used, _window in codex_samples), default=last_used)
         return last_used, peak_current, model_hint or None, observed_window or None
 
-    if not claude_samples:
+    if codex_seen or not claude_samples:
         return None, None, model_hint or None, None
 
     last_used, current_model = claude_samples[-1]
@@ -524,7 +536,6 @@ def _extract_codex_snapshot(transcript_path: str) -> dict:
         elif ev_type == "response_item" and payload_type == "function_call":
             tools.append({
                 "name": payload.get("name") or "tool_call",
-                "args": _clip(payload.get("arguments") or "", 2_000),
                 "ts": ts,
             })
         elif ev_type == "event_msg" and payload_type == "token_count":
@@ -541,17 +552,7 @@ def _extract_codex_snapshot(transcript_path: str) -> dict:
     }
 
 
-def _latest_codex_snapshot_path(data: dict) -> str:
-    outdir = _codex_continuity_dir(data)
-    if not outdir:
-        return ""
-    latest = os.path.join(outdir, "latest.md")
-    return latest if os.path.isfile(latest) else ""
-
-
 def _write_codex_precompact_snapshot(data: dict, used: int = None, window: int = None, model: str = "") -> str:
-    if not _is_codex_payload(data):
-        return ""
     outdir = _codex_continuity_dir(data)
     if not outdir:
         return ""
@@ -559,8 +560,8 @@ def _write_codex_precompact_snapshot(data: dict, used: int = None, window: int =
     digest = _extract_codex_snapshot(data.get("transcript_path") or "")
     session_id = _slug(data.get("session_id") or "unknown")
     turn_id = _slug(data.get("turn_id") or "turn")
-    trigger = data.get("trigger") or "unknown"
-    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    trigger = _slug(data.get("trigger") or "unknown")
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     path = os.path.join(outdir, f"{stamp}_{session_id}_{turn_id}_{trigger}.md")
     latest = os.path.join(outdir, "latest.md")
 
@@ -568,6 +569,8 @@ def _write_codex_precompact_snapshot(data: dict, used: int = None, window: int =
         "# Codex Continuity Snapshot",
         "",
         f"_Generated: {_now()}_",
+        "",
+        "Optional historical evidence only. Continue from the compacted summary and newest user instruction.",
         "",
         "## Event",
         f"- Event: {data.get('hook_event_name') or 'PreCompact'}",
@@ -587,7 +590,7 @@ def _write_codex_precompact_snapshot(data: dict, used: int = None, window: int =
 
     lines.extend(["", "## Recent Conversation"])
     if digest["messages"]:
-        for msg in digest["messages"]:
+        for msg in reversed(digest["messages"]):
             role = (msg.get("role") or "message").title()
             ts = msg.get("ts") or ""
             lines.extend(["", f"### {role} {ts}".rstrip(), _clip(msg.get("text") or "")])
@@ -596,34 +599,42 @@ def _write_codex_precompact_snapshot(data: dict, used: int = None, window: int =
 
     lines.extend(["", "## Recent Tool Calls"])
     if digest["tools"]:
-        for tool in digest["tools"]:
-            lines.extend([
-                "",
-                f"### {tool.get('name') or 'tool_call'} {tool.get('ts') or ''}".rstrip(),
-                "```json",
-                _clip(tool.get("args") or "", 2_000),
-                "```",
-            ])
+        for tool in reversed(digest["tools"]):
+            lines.append("- " + _clip(f"{tool['name']} {tool['ts']}".rstrip(), 200))
     else:
         lines.append("No recent tool calls were available in the transcript tail.")
 
-    lines.extend([
-        "",
-        "## Resume Checklist",
-        "- Read this snapshot before relying on the compacted conversation summary.",
-        "- Reconcile project DEV_NOTES.md, CHANGELOG.md, LESSONS.md, and TODO.md before continuing substantial work.",
-        "- Treat the original transcript as the source of truth if this snapshot and the compacted summary disagree.",
-    ])
-
     body = "\n".join(lines).strip() + "\n"
     if len(body) > CODEX_SNAPSHOT_TEXT_LIMIT:
-        body = body[:CODEX_SNAPSHOT_TEXT_LIMIT].rstrip() + "\n\n...[snapshot truncated by continuity hook]\n"
+        suffix = "\n\n...[snapshot truncated by continuity hook]\n"
+        body = body[:CODEX_SNAPSHOT_TEXT_LIMIT - len(suffix)].rstrip() + suffix
 
-    os.makedirs(outdir, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(body)
-    shutil.copyfile(path, latest)
+    for directory in (os.path.dirname(outdir), outdir):
+        if os.path.lexists(directory):
+            info = os.lstat(directory)
+            if (not stat.S_ISDIR(info.st_mode)
+                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                return ""
+        else:
+            os.mkdir(directory, mode=0o700)
+    _replace_snapshot(path, body)
+    _replace_snapshot(latest, body)
     return path
+
+
+def _replace_snapshot(path: str, body: str) -> None:
+    # Replace the directory entry instead of following a pre-existing file symlink.
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=os.path.dirname(path),
+                                         delete=False) as fh:
+            temp_path = fh.name
+            fh.write(body)
+        os.replace(temp_path, path)
+        temp_path = None
+    finally:
+        if temp_path is not None:
+            os.unlink(temp_path)
 
 
 def _state_path(session_id: str) -> str:
@@ -688,11 +699,11 @@ def _pending_flag_path(session_id: str) -> str:
 # ===========================================================================
 
 def handle_stop(data: dict) -> None:
-    if data.get("stop_hook_active"):   # loop guard: don't re-block our own block
+    if data.get("stop_hook_active") or _is_codex_payload(data):
         return
 
     session_id = data.get("session_id", "")
-    runtime = "codex" if _is_codex_payload(data) else "claude"
+    runtime = "claude"
     used, peak, model, observed_window = _usage_summary(data.get("transcript_path", ""), data.get("model", ""))
     model = data.get("model") or model
     if not used:
@@ -702,10 +713,9 @@ def handle_stop(data: dict) -> None:
     threshold = watchdog_tokens(model, window, runtime)
     state = _load_state(session_id)
 
-    if used < rearm_tokens(model, window):   # re-arm after a compaction
-        if state.get("fired"):
-            state["fired"] = False
-            _save_state(session_id, state)
+    if state.get("fired") and used < min(rearm_tokens(model, window), threshold):
+        state["fired"] = False
+        _save_state(session_id, state)
         return
 
     if used >= threshold and not state.get("fired"):
@@ -727,6 +737,10 @@ def handle_stop(data: dict) -> None:
         est = compaction_estimate(window, runtime)
         compacts_near = est if est is not None else window
         cal_note = "calibrated from recent history" if est is not None else "window cap, no recent data yet"
+        budget = _claude_compact_budget()
+        if budget and budget <= compacts_near:
+            compacts_near = budget
+            cal_note = "configured auto-compaction budget"
         banner = (
             "[!] SESSION-CONTINUITY WATCHDOG FIRED\n"
             "   Context: %s / %s tokens  (%d%% full)\n"
@@ -750,14 +764,17 @@ def handle_stop(data: dict) -> None:
 
 
 def handle_precompact(data: dict) -> None:
+    runtime = "codex" if _is_codex_payload(data) else "claude"
     used, _peak, model, observed_window = _usage_summary(
         data.get("transcript_path", ""), data.get("model", "")
     )
     model = data.get("model") or model
-    window = observed_window or (window_for_model(model, used or 0) if (model or used) else None)
+    window = observed_window
+    if runtime == "claude" and not window and (model or used):
+        window = window_for_model(model, used or 0)
     project = _project_name(data)
     session_id = data.get("session_id", "")
-    runtime = "codex" if _is_codex_payload(data) else "claude"
+    trigger = data.get("trigger")
     snapshot_path = ""
     if runtime == "codex":
         try:
@@ -765,45 +782,53 @@ def handle_precompact(data: dict) -> None:
         except Exception:
             snapshot_path = ""
 
-    _log_compaction({
-        "ts": _now(), "event": "PreCompact", "trigger": data.get("trigger"),
-        "session_id": session_id, "project": project, "model": model,
-        "used_tokens": used, "window": window, "cwd": _session_cwd(data),
-        "runtime": runtime, "snapshot_path": snapshot_path,
-    })
-    try:
-        os.makedirs(STATE_DIR, exist_ok=True)
-        with open(_pending_flag_path(session_id), "w", encoding="utf-8") as fh:
-            fh.write(_now())
-    except Exception:
-        pass
+    if trigger == "auto":
+        _log_compaction({
+            "ts": _now(), "event": "PreCompact", "trigger": trigger,
+            "session_id": session_id, "project": project, "model": model,
+            "used_tokens": used, "window": window, "cwd": _session_cwd(data),
+            "runtime": runtime, "snapshot_path": snapshot_path,
+        })
+    if runtime == "codex":
+        return
+    if session_id:
+        try:
+            os.makedirs(STATE_DIR, exist_ok=True)
+            with open(_pending_flag_path(session_id), "w", encoding="utf-8") as fh:
+                fh.write(_now())
+        except OSError:
+            pass
     where = (" at ~%s context tokens" % format(used, ",")) if used else ""
-    snapshot = (" Snapshot: %s" % snapshot_path) if snapshot_path else ""
+    label = {"auto": "Automatic", "manual": "Manual"}.get(trigger)
+    action = label + " compaction" if label else "Compaction"
     print(json.dumps({
-        "systemMessage": "Auto-compaction fired%s in [%s] (%s) — context is being summarized; session detail may be lost.%s"
-                         % (where, project, model or "unknown", snapshot),
+        "systemMessage": "%s%s in [%s]: context is being summarized; session detail may be lost."
+                         % (action, where, project),
     }))
 
 
 def handle_session_start(data: dict) -> None:
-    source = (data.get("source") or "").lower()
-    flag = _pending_flag_path(data.get("session_id", ""))
-    if source not in ("compact", "resume") and not os.path.isfile(flag):
+    session_id = data.get("session_id")
+    if not session_id or _is_codex_payload(data):
+        return
+    if data.get("source") not in ("compact", "resume"):
         return
     try:
-        if os.path.isfile(flag):
-            os.remove(flag)
-    except Exception:
-        pass
+        os.remove(_pending_flag_path(session_id))
+    except OSError:
+        return
+    if data.get("source") == "compact":
+        state = _load_state(session_id)
+        if state.get("fired"):
+            state["fired"] = False
+            _save_state(session_id, state)
     context = (
-        "This session was just compacted or resumed — fine detail from earlier may "
-        "have been lost. Before continuing, open this project's DEV_NOTES.md, "
-        "CHANGELOG.md, LESSONS.md and TODO.md (project root or memory/) and confirm "
-        "they reflect the true current state; finish any notes that were left incomplete."
+        "Continue from the compacted summary and the newest user instruction. "
+        "If a detail is missing, check only the READ THIS FIRST block in DEV_NOTES.md "
+        "(project root or memory/), at most 40 lines or 4,000 characters. "
+        "Look up a specific section only if still needed. Do not reread full history "
+        "or start a notes-writing pass just because compaction occurred."
     )
-    latest_snapshot = _latest_codex_snapshot_path(data)
-    if latest_snapshot:
-        context += " Also read the Codex continuity snapshot at %s." % latest_snapshot
     print(json.dumps({
         "hookSpecificOutput": {
             "hookEventName": "SessionStart",

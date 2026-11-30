@@ -6,6 +6,21 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **Manual Codex notes skill.** Invoke `$update-notes` to refresh project continuity docs and leave a concise, evidence-backed handoff. No hooks required.
+
+### Changed
+- **Codex is passive by default.** Register only PreCompact, with `--codex` for explicit runtime selection even with custom log locations. Manual and automatic compactions save a local snapshot capped at 16,000 characters, with tool names but no tool arguments. Only automatic compactions enter the Codex ledger.
+- **Claude Code still uses Stop, PreCompact, and SessionStart.** The 1M fallback is now 88%. Calibration uses two or more matching auto-compactions in 45 days and can only lower the default threshold, which honors a lower configured compaction budget. The ledger is auto-only; manual compaction still warns. Post-compaction recovery is bounded and deduplicated, using the compacted summary and targeted excerpts instead of full project history.
+
+### Fixed
+- Codex usage parsing uses current request usage only; missing current usage does not fall back to cumulative totals.
+
+### Removed
+- Codex no longer forces Stop, nudges for notes before compacting, or automatically rereads project notes or snapshots after compaction. Existing installs must remove the watchdog's legacy Codex Stop and SessionStart entries; merging the updated snippet will not delete them.
+
+## [2.0.0] - 2026-07-01
+
+### Added
 - **Codex support in the watchdog.** The hook now detects Codex using Codex-specific signals (`.codex/sessions` transcript paths or `event_msg`/`token_count` telemetry), parses Codex token-count events, and writes Codex PreCompact snapshots to `.codex/continuity/`.
 - **Runtime-separated calibration.** Claude Code keeps `compaction_log.jsonl`; Codex uses `compaction_log.codex.jsonl`, with exact observed-window matching for Codex context windows.
 - `codex.hooks.snippet.json` and `tests/test_dual_runtime_boundary.py` for Codex registration and boundary regression coverage.

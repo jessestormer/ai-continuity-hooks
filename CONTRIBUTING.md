@@ -29,15 +29,17 @@ No framework needed — these are small scripts you can exercise directly.
 echo '{}' | python3 hooks/inject_local_time.py
 ```
 
-**Watchdog** — force a cold fire with a synthetic transcript. Create a one-line JSONL file containing an assistant `usage` block, then pipe a `Stop` event at it with the re-arm floor dropped:
+**Claude Code watchdog** — force a cold fire by sending `Stop` with a synthetic usage block and a low fire threshold:
 
 ```bash
 printf '%s\n' '{"message":{"usage":{"input_tokens":5000},"model":"claude-haiku-4-5"}}' > /tmp/t.jsonl
 echo '{"hook_event_name":"Stop","session_id":"t","transcript_path":"/tmp/t.jsonl","cwd":"/tmp"}' \
-  | NOTES_WATCHDOG_TOKENS=1 NOTES_WATCHDOG_REARM_TOKENS=0 python3 hooks/continuity_watchdog.py
+  | NOTES_WATCHDOG_TOKENS=1 python3 hooks/continuity_watchdog.py
 ```
 
 You should see a JSON object containing `"decision": "block"`. Confirm every invocation exits 0 (`echo $?`).
+
+**Runtime regression suite** — run `python3 -m unittest discover -s tests -v` (use `python` on Windows). It exercises the Claude Code Stop and recovery behavior and verifies that Codex PreCompact writes local evidence without returning instructions or blocking.
 
 ## Style
 
