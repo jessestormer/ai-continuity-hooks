@@ -20,9 +20,10 @@ See README.md for install. Edit the TUNABLES block below to taste.
 
 import json
 import os
-import shutil
+import stat
 import sys
 import datetime
+import tempfile
 
 # ===========================================================================
 # TUNABLES — the knobs you are most likely to change
@@ -347,7 +348,7 @@ def _transcript_has_codex_token_count(transcript_path: str) -> bool:
     if not transcript_path or not os.path.isfile(transcript_path):
         return False
     try:
-        for line in _tail_bytes(transcript_path, 256 * 1024).splitlines():
+        for line in _tail_bytes(transcript_path).splitlines():
             line = line.strip()
             if not line:
                 continue
@@ -608,11 +609,32 @@ def _write_codex_precompact_snapshot(data: dict, used: int = None, window: int =
         suffix = "\n\n...[snapshot truncated by continuity hook]\n"
         body = body[:CODEX_SNAPSHOT_TEXT_LIMIT - len(suffix)].rstrip() + suffix
 
-    os.makedirs(outdir, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(body)
-    shutil.copyfile(path, latest)
+    for directory in (os.path.dirname(outdir), outdir):
+        if os.path.lexists(directory):
+            info = os.lstat(directory)
+            if (not stat.S_ISDIR(info.st_mode)
+                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                return ""
+        else:
+            os.mkdir(directory, mode=0o700)
+    _replace_snapshot(path, body)
+    _replace_snapshot(latest, body)
     return path
+
+
+def _replace_snapshot(path: str, body: str) -> None:
+    # Replace the directory entry instead of following a pre-existing file symlink.
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=os.path.dirname(path),
+                                         delete=False) as fh:
+            temp_path = fh.name
+            fh.write(body)
+        os.replace(temp_path, path)
+        temp_path = None
+    finally:
+        if temp_path is not None:
+            os.unlink(temp_path)
 
 
 def _state_path(session_id: str) -> str:
@@ -795,6 +817,11 @@ def handle_session_start(data: dict) -> None:
         os.remove(_pending_flag_path(session_id))
     except OSError:
         return
+    if data.get("source") == "compact":
+        state = _load_state(session_id)
+        if state.get("fired"):
+            state["fired"] = False
+            _save_state(session_id, state)
     context = (
         "Continue from the compacted summary and the newest user instruction. "
         "If a detail is missing, check only the READ THIS FIRST block in DEV_NOTES.md "

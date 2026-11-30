@@ -214,7 +214,7 @@ class DualRuntimeBoundaryTests(unittest.TestCase):
             state = Path(tmp) / "state"
             watchdog.STATE_DIR = str(state)
             watchdog.WATCHDOG_ROOT = ""
-            transcript = project / ".codex" / "sessions" / "session.jsonl"
+            transcript = project / "custom-session.jsonl"
             write_jsonl(transcript, [
                 {
                     "type": "event_msg",
@@ -225,7 +225,8 @@ class DualRuntimeBoundaryTests(unittest.TestCase):
                             "model_context_window": 258400,
                         },
                     },
-                }
+                },
+                {"type": "response_item", "payload": {"type": "message", "content": "a" * 300_000}},
             ])
             os.environ["NOTES_WATCHDOG_TOKENS"] = "150000"
             payload = {
@@ -274,6 +275,20 @@ class DualRuntimeBoundaryTests(unittest.TestCase):
             self.assertIn("example_tool", body)
             self.assertNotIn("omit-this", body)
 
+    def test_codex_snapshot_does_not_overwrite_link_target(self):
+        with temp_dir() as tmp:
+            target = Path(tmp) / "other-file"
+            target.write_text("leave intact", encoding="utf-8")
+            latest = Path(tmp) / ".codex" / "continuity" / "latest.md"
+            latest.parent.mkdir(parents=True)
+            try:
+                os.link(target, latest)
+            except OSError:
+                self.skipTest("hard links unavailable on test volume")
+            watchdog._write_codex_precompact_snapshot({"cwd": tmp})
+            self.assertEqual(target.read_text(encoding="utf-8"), "leave intact")
+            self.assertIn("Codex Continuity Snapshot", latest.read_text(encoding="utf-8"))
+
     def test_claude_manual_does_not_calibrate_and_recovery_is_one_shot(self):
         with temp_dir() as tmp:
             watchdog.STATE_DIR = tmp
@@ -315,6 +330,12 @@ class DualRuntimeBoundaryTests(unittest.TestCase):
             warnings = [json.loads(line) for line in buf.getvalue().splitlines()]
             self.assertEqual([warning["decision"] for warning in warnings], ["block", "block"])
             self.assertIn("configured auto-compaction budget", warnings[0]["reason"])
+            with contextlib.redirect_stdout(io.StringIO()) as buf:
+                watchdog.handle_precompact({**payload, "trigger": "auto"})
+                watchdog.handle_session_start({**payload, "source": "compact"})
+                # The first Stop after compaction may already exceed the threshold.
+                watchdog.handle_stop(payload)
+            self.assertEqual(json.loads(buf.getvalue().splitlines()[-1])["decision"], "block")
 
 if __name__ == "__main__":
     unittest.main()

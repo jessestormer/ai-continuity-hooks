@@ -165,7 +165,7 @@ All in the **TUNABLES** block at the top of `continuity_watchdog.py`:
 
 - **Where it runs** — `WATCHDOG_ROOT`: empty = every project (default); set a path to confine it to one tree. (Env: `CONTINUITY_WATCHDOG_ROOT`.)
 - **Claude Code Stop threshold** — the fixed fallback is 88% for a 1M window and 80% for a 200K window. The default threshold leaves room below a lower custom `CLAUDE_CODE_AUTO_COMPACT_WINDOW` budget. Calibration uses at least two matching automatic-compaction samples from the past 45 days in `.claude/state/compaction_log.jsonl`; it can lower the resulting threshold but cannot raise it. Explicit watchdog overrides are `NOTES_WATCHDOG_PCT` (fraction) and `NOTES_WATCHDOG_TOKENS` (absolute count). Disable calibration with `NOTES_WATCHDOG_AUTOCAL=0`.
-- **Claude Code re-arm floor** — `REARM_PCT` defaults to 0.50. After a notes prompt, the watchdog re-arms when context drops below both the floor and the fire threshold. Override the floor with `NOTES_WATCHDOG_REARM_PCT` or `NOTES_WATCHDOG_REARM_TOKENS`.
+- **Claude Code re-arm floor** — `REARM_PCT` defaults to 0.50. After a notes prompt, the watchdog re-arms when compaction finishes or context drops below both the floor and the fire threshold. Override the floor with `NOTES_WATCHDOG_REARM_PCT` or `NOTES_WATCHDOG_REARM_TOKENS`.
 - **Claude Code model windows** — `window_for_model()`: edit the name list / sizes if your models differ.
 - **What notes get written** — `build_notes_directive()`: this is just text. Rewrite it to match YOUR doc names and standards (it's the easiest thing to repurpose).
 
@@ -195,7 +195,7 @@ The watchdog's real trick is the **Stop-hook block**: any "do X before the turn 
 - **Never breaks a session.** Every hook is wrapped to exit 0 on any error. Worst case, it does nothing.
 - **No network, no external deps.** Pure Python standard library. Reads only your local transcript; writes runtime state to `.claude/state/` and, for Codex PreCompact snapshots, `.codex/continuity/`.
 - **Loop-safe.** Claude Code's watchdog won't re-block a stop it triggered (`stop_hook_active` guard) and fires once per fill-cycle. Codex does not block stops.
-- **Local session data.** Snapshots and ledgers can contain project or session details. Keep them out of version control and review them before sharing.
+- **Local session data.** Snapshots include recent conversation text and can contain sensitive information. Add `.codex/continuity/` and `.claude/state/` to each project's ignore rules before enabling the hooks; this repo's ignore rules do not apply to other projects. Review snapshots before sharing.
 - **Uninstall:** delete this kit's hook entries from `~/.claude/settings.json` and/or `~/.codex/hooks.json`. Remove any copies of the scripts, command, or skill you installed. Per-project watchdog state and snapshots in `.claude/state/` and `.codex/continuity/` are optional to retain.
 
 ---
