@@ -4,10 +4,12 @@ import io
 import json
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 WATCHDOG_ENV_KEYS = (
@@ -16,6 +18,7 @@ WATCHDOG_ENV_KEYS = (
     "NOTES_WATCHDOG_TOKENS",
     "NOTES_WATCHDOG_REARM_PCT",
     "NOTES_WATCHDOG_REARM_TOKENS",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -109,6 +112,12 @@ class DualRuntimeBoundaryTests(unittest.TestCase):
             self.assertEqual(peak, 1250)
             self.assertEqual(model, "gpt-5.5")
             self.assertEqual(window, 258400)
+            with transcript.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"payload": {"type": "token_count", "info": {
+                    "total_token_usage": {"total_tokens": 9999999},
+                }}}) + "\n")
+            self.assertEqual(watchdog._usage_summary(str(transcript), "gpt-5.5"),
+                             (None, None, "gpt-5.5", None))
 
     def test_codex_and_claude_ledgers_are_physically_separate(self):
         with temp_dir() as tmp:
@@ -181,19 +190,25 @@ class DualRuntimeBoundaryTests(unittest.TestCase):
                 "transcript_path": str(transcript),
             }
 
-            with contextlib.redirect_stdout(io.StringIO()):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
                 watchdog.handle_precompact(payload)
+                watchdog.handle_precompact({**payload, "trigger": "manual", "turn_id": "turn-3"})
+            self.assertEqual(buf.getvalue(), "")
 
             latest = project / ".codex" / "continuity" / "latest.md"
             self.assertTrue(latest.exists())
             body = latest.read_text(encoding="utf-8")
             self.assertIn("# Codex Continuity Snapshot", body)
             self.assertIn("Please keep my notes safe.", body)
-            self.assertTrue((state / "compaction_log.codex.jsonl").exists())
+            self.assertNotIn("Resume Checklist", body)
+            entries = (state / "compaction_log.codex.jsonl").read_text(encoding="utf-8").splitlines()
+            self.assertEqual([json.loads(entry)["trigger"] for entry in entries], ["auto"])
             self.assertFalse((state / "compaction_log.jsonl").exists())
+            self.assertFalse(Path(watchdog._pending_flag_path("sess-1")).exists())
 
 
-    def test_codex_stop_banner_uses_codex_calibration_estimate(self):
+    def test_codex_legacy_stop_and_session_start_do_not_emit_or_consume_state(self):
         with temp_dir() as tmp:
             project = Path(tmp) / "project"
             state = Path(tmp) / "state"
@@ -212,24 +227,7 @@ class DualRuntimeBoundaryTests(unittest.TestCase):
                     },
                 }
             ])
-            now = datetime.now().isoformat(timespec="seconds")
-            for used in (180000, 185000, 190000):
-                watchdog._log_compaction({
-                    "ts": now,
-                    "trigger": "auto",
-                    "runtime": "codex",
-                    "used_tokens": used,
-                    "window": 258400,
-                })
-            for used in (90000, 95000, 100000):
-                watchdog._log_compaction({
-                    "ts": now,
-                    "trigger": "auto",
-                    "runtime": "claude",
-                    "used_tokens": used,
-                    "window": 200000,
-                    "model": "haiku",
-                })
+            os.environ["NOTES_WATCHDOG_TOKENS"] = "150000"
             payload = {
                 "hook_event_name": "Stop",
                 "session_id": "stop-1",
@@ -239,13 +237,84 @@ class DualRuntimeBoundaryTests(unittest.TestCase):
             }
 
             buf = io.StringIO()
+            state.mkdir()
+            flag = Path(watchdog._pending_flag_path("stop-1"))
+            flag.touch()
             with contextlib.redirect_stdout(buf):
                 watchdog.handle_stop(payload)
+                watchdog.handle_session_start({**payload, "source": "compact"})
+            self.assertEqual(buf.getvalue(), "")
+            self.assertEqual(list(state.iterdir()), [flag])
 
-            out = json.loads(buf.getvalue())
-            self.assertEqual(out["decision"], "block")
-            self.assertIn("auto-compacts near 180,000", out["reason"])
-            self.assertNotIn("auto-compacts near 90,000", out["reason"])
+    def test_explicit_codex_cli_uses_passive_capture_without_transcript_signals(self):
+        with temp_dir() as tmp:
+            payload = {"hook_event_name": "PreCompact", "trigger": "manual",
+                       "session_id": "custom", "cwd": tmp, "transcript_path": "missing.jsonl"}
+            env = {**os.environ, "CONTINUITY_WATCHDOG_ROOT": ""}
+            result = subprocess.run([sys.executable, str(HOOK), "--codex"], env=env,
+                                    input=json.dumps(payload), capture_output=True, text=True, check=True)
+            self.assertEqual(result.stdout, "")
+            self.assertTrue((Path(tmp) / ".codex" / "continuity" / "latest.md").is_file())
+            self.assertFalse((Path(tmp) / ".claude" / "state").exists())
+
+    def test_codex_snapshot_prefers_recent_messages_and_omits_tool_arguments(self):
+        with temp_dir() as tmp:
+            transcript = Path(tmp) / "session.jsonl"
+            messages = [{"type": "event_msg", "payload": {
+                "type": "user_message", "message": f"message-{i:02d} " + "a" * 6000,
+            }} for i in range(10)]
+            write_jsonl(transcript, messages + [{"type": "response_item", "payload": {
+                "type": "function_call", "name": "example_tool", "arguments": "omit-this",
+            }}])
+            path = watchdog._write_codex_precompact_snapshot({"cwd": tmp, "transcript_path": str(transcript)})
+            body = Path(path).read_text(encoding="utf-8")
+            self.assertLessEqual(len(body), watchdog.CODEX_SNAPSHOT_TEXT_LIMIT)
+            self.assertNotIn("message-01", body)
+            self.assertLess(body.index("message-09"), body.index("message-02"))
+            self.assertIn("example_tool", body)
+            self.assertNotIn("omit-this", body)
+
+    def test_claude_manual_does_not_calibrate_and_recovery_is_one_shot(self):
+        with temp_dir() as tmp:
+            watchdog.STATE_DIR = tmp
+            payload = {"cwd": tmp, "session_id": "claude", "trigger": "manual"}
+            with contextlib.redirect_stdout(io.StringIO()) as buf:
+                watchdog.handle_precompact(payload)
+            self.assertIn("Manual compaction", json.loads(buf.getvalue())["systemMessage"])
+            self.assertFalse(Path(watchdog._compaction_log_path()).exists())
+            with contextlib.redirect_stdout(io.StringIO()) as buf:
+                watchdog.handle_session_start({**payload, "source": "compact", "session_id": "other"})
+                watchdog.handle_session_start({**payload, "source": "compact"})
+                watchdog.handle_session_start({**payload, "source": "resume"})
+            context = json.loads(buf.getvalue())["hookSpecificOutput"]["additionalContext"]
+            self.assertIn("newest user instruction", context)
+            self.assertIn("READ THIS FIRST", context)
+            self.assertLess(len(context), 500)
+            self.assertNotIn("CHANGELOG.md", context)
+
+    def test_claude_calibration_stays_below_configured_budget_and_can_fire(self):
+        with temp_dir() as tmp:
+            watchdog.STATE_DIR = tmp
+            self.assertEqual(watchdog.watchdog_tokens("opus"), 880000)
+            for used in (740000, 920000):
+                watchdog._log_compaction({"ts": (datetime.now() - timedelta(days=25)).isoformat(),
+                                          "trigger": "auto", "runtime": "claude",
+                                          "used_tokens": used, "window": 1000000})
+            self.assertEqual(watchdog.watchdog_tokens("opus"), 690000)
+            os.environ["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = "300000"
+            self.assertEqual(watchdog.watchdog_tokens("opus"), 250000)
+            os.environ["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = "300k"
+            self.assertEqual(watchdog.watchdog_tokens("opus"), 250000)
+            self.assertEqual(watchdog.watchdog_tokens("gpt", 258400, "codex"), 206720)
+            transcript = Path(tmp) / "claude.jsonl"
+            payload = {"cwd": tmp, "session_id": "claude", "transcript_path": str(transcript)}
+            with contextlib.redirect_stdout(io.StringIO()) as buf:
+                for used in (251000, 252000, 90000, 251000):
+                    write_jsonl(transcript, [{"message": {"model": "opus", "usage": {"input_tokens": used}}}])
+                    watchdog.handle_stop(payload)
+            warnings = [json.loads(line) for line in buf.getvalue().splitlines()]
+            self.assertEqual([warning["decision"] for warning in warnings], ["block", "block"])
+            self.assertIn("configured auto-compaction budget", warnings[0]["reason"])
 
 if __name__ == "__main__":
     unittest.main()
